@@ -15,6 +15,7 @@ Requires: numpy, scipy, matplotlib, PyQt5
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -104,6 +105,36 @@ class SeriesWorker(QtCore.QThread):
         self.done.emit(rows)
 
 
+def draw_lifetime_series(fig, rows):
+    """Lifetimes (with mean lifetime) and intensities versus energy of fitted series rows."""
+    fig.clear()
+    ok = sorted((r for r in rows if "fit" in r), key=lambda r: r["energy"])
+    ax1, ax2 = fig.add_subplot(121), fig.add_subplot(122)
+    if ok:
+        n = max(len(r["fit"].result_lifetimes) for r in ok)
+        for j in range(n):
+            sel = [r for r in ok if len(r["fit"].result_lifetimes) > j]
+            e = [r["energy"] for r in sel]
+            color = COMPONENT_COLORS[j % len(COMPONENT_COLORS)]
+            ax1.errorbar(e, [r["fit"].result_lifetimes[j] for r in sel],
+                         [r["fit"].fit_err_lt[j] for r in sel], fmt="o-", ms=4, color=color,
+                         label=f"τ{j + 1}")
+            ax2.errorbar(e, [r["fit"].result_intensities[j] for r in sel],
+                         [r["fit"].fit_err_int[j] for r in sel], fmt="o-", ms=4, color=color,
+                         label=f"I{j + 1}")
+        ax1.errorbar([r["energy"] for r in ok], [r["fit"].result_mean_lifetime for r in ok],
+                     [r["fit"].fit_err_mean_lifetime for r in ok], fmt="s--", ms=4, color="black",
+                     label="τ mean")
+        ax1.set_yscale("log")
+        for ax in (ax1, ax2):
+            ax.legend(fontsize=8)
+    ax1.set_ylabel("lifetime (ps)")
+    ax2.set_ylabel("intensity (%)")
+    for ax in (ax1, ax2):
+        ax.set_xlabel("energy (keV)")
+        ax.grid(alpha=0.3)
+
+
 class SeriesDialog(QtWidgets.QDialog):
     """Results of a series: table, and values versus energy.
     mode "irf": resolution function series (widths), "sample": lifetime series."""
@@ -140,30 +171,8 @@ class SeriesDialog(QtWidgets.QDialog):
         split.addWidget(t)
         if ok and not irf:
             fig = Figure(figsize=(6, 3), layout="constrained")
-            canvas = FigureCanvasQTAgg(fig)
-            ax1, ax2 = fig.add_subplot(121), fig.add_subplot(122)
-            n = max(len(r["fit"].result_lifetimes) for r in ok)
-            for j in range(n):
-                sel = [r for r in ok if len(r["fit"].result_lifetimes) > j]
-                e = [r["energy"] for r in sel]
-                color = COMPONENT_COLORS[j % len(COMPONENT_COLORS)]
-                ax1.errorbar(e, [r["fit"].result_lifetimes[j] for r in sel],
-                             [r["fit"].fit_err_lt[j] for r in sel], fmt="o-", ms=4, color=color,
-                             label=f"τ{j + 1}")
-                ax2.errorbar(e, [r["fit"].result_intensities[j] for r in sel],
-                             [r["fit"].fit_err_int[j] for r in sel], fmt="o-", ms=4, color=color,
-                             label=f"I{j + 1}")
-            ax1.errorbar([r["energy"] for r in ok], [r["fit"].result_mean_lifetime for r in ok],
-                         [r["fit"].fit_err_mean_lifetime for r in ok], fmt="s--", ms=4, color="black",
-                         label="τ mean")
-            ax1.set_yscale("log")
-            ax1.set_ylabel("lifetime (ps)")
-            ax2.set_ylabel("intensity (%)")
-            for ax in (ax1, ax2):
-                ax.set_xlabel("energy (keV)")
-                ax.grid(alpha=0.3)
-                ax.legend(fontsize=8)
-            split.addWidget(canvas)
+            draw_lifetime_series(fig, rows)
+            split.addWidget(FigureCanvasQTAgg(fig))
         elif ok:
             fig = Figure(figsize=(6, 3), layout="constrained")
             canvas = FigureCanvasQTAgg(fig)
@@ -475,8 +484,6 @@ class FitPage(QtWidgets.QWidget):
 
         if self.irf_mode:
             self._build_series_box(pv)
-        else:
-            self._build_sample_series_box(pv)
         pv.addStretch(1)
 
         scroll = QtWidgets.QScrollArea()
@@ -747,34 +754,6 @@ class FitPage(QtWidgets.QWidget):
         gl.addWidget(b, 2, 0, 1, 2)
         pv.addWidget(box)
 
-    def _build_sample_series_box(self, pv):
-        box = QtWidgets.QGroupBox("Series (same fit settings for many spectra)")
-        gl = QtWidgets.QGridLayout(box)
-        self.series_header_dir = QtWidgets.QLineEdit()
-        self.series_header_dir.setPlaceholderText("folder with header files for all energies")
-        self.series_header_dir.setToolTip("Each spectrum of the series gets the header file of its energy\n"
-                                          "from this folder (header_4.00.dat, header4.00.dat, …)")
-        gl.addWidget(QtWidgets.QLabel("Header folder:"), 0, 0)
-        gl.addWidget(self.series_header_dir, 0, 1)
-        b = QtWidgets.QToolButton(text="…")
-        b.setToolTip("Choose the header folder")
-        b.clicked.connect(self._choose_series_header_dir)
-        gl.addWidget(b, 0, 2)
-        b = QtWidgets.QPushButton("Fit series…")
-        b.setToolTip("Fit several spectra with the settings of this tab (lifetime start values,\n"
-                     "fit range, cut-outs, background). Stop channel and cut-outs keep their\n"
-                     "distance to the peak, the background is the mean of the background range.\n"
-                     "Every spectrum gets an entry in its fit log.")
-        b.clicked.connect(self.run_sample_series)
-        gl.addWidget(b, 1, 0, 1, 3)
-        pv.addWidget(box)
-
-    def _choose_series_header_dir(self):
-        d = QtWidgets.QFileDialog.getExistingDirectory(
-            self, "Header folder", self.series_header_dir.text() or str(self.settings.value("header_dir", "")))
-        if d:
-            self.series_header_dir.setText(d)
-
     def _pick_button(self, kind, tip):
         b = QtWidgets.QToolButton(text="⌖ pick")
         b.setToolTip(tip + " (Esc cancels)")
@@ -808,8 +787,6 @@ class FitPage(QtWidgets.QWidget):
             self.generate_start_values()
         else:
             self.auto_header_cb.setChecked(str(self.value("auto_header", "true")).lower() == "true")
-            self.series_header_dir.setText(str(self.value("series_header_dir", "")
-                                               or self.settings.value("header_dir", "")))
             comps = self.value("components", "")
             try:
                 rows = [[float(t), f == "1", None if i == "" else float(i)]
@@ -837,7 +814,6 @@ class FitPage(QtWidgets.QWidget):
                 s.setValue(self.key(f"irf_free_{k}"), cb.isChecked())
         else:
             s.setValue(self.key("auto_header"), self.auto_header_cb.isChecked())
-            s.setValue(self.key("series_header_dir"), self.series_header_dir.text())
             try:
                 s.setValue(self.key("components"), ";".join(
                     f"{c.lifetime}|{int(c.fix_lifetime)}|{'' if c.intensity is None else c.intensity}"
@@ -1321,27 +1297,6 @@ class FitPage(QtWidgets.QWidget):
         self._start_series(fr.irf_series, paths, out_dir, out_dir=out_dir, pattern=self.header_pattern.text(),
                            template=template, chain=self.chain_cb.isChecked())
 
-    def run_sample_series(self):
-        if self.busy():
-            return
-        if self.spectrum is None:
-            self._error("Fit series", "Load one spectrum of the series first and set up the fit with it\n"
-                        "(start values, fit range, cut-outs, background). The series uses these settings.")
-            return
-        folder = self.series_header_dir.text().strip()
-        if not os.path.isdir(folder):
-            self._error("Fit series", "Choose the folder with the header files (one per energy).")
-            return
-        try:
-            template = self.build_request()
-        except ValueError as e:
-            self._error("Fit series", f"Check the settings: {e}")
-            return
-        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
-            self, "Spectra of the series", os.path.dirname(self.spectrum_path), SPECTRUM_FILTER)
-        if paths:
-            self._start_series(fr.sample_series, paths, folder, header_folder=folder, template=template)
-
     def _start_series(self, func, paths, result_dir, **kwargs):
         lo, hi = int(self.bg_lo.value()), int(self.bg_hi.value())
         self.series_dialog = QtWidgets.QProgressDialog("Fitting…", "Cancel", 0, len(paths), self)
@@ -1741,9 +1696,429 @@ class FitPage(QtWidgets.QWidget):
         QtWidgets.QMessageBox.warning(self, title, msg)
 
 
+class SeriesPage(QtWidgets.QWidget):
+    """Tab 'Series': all spectra of a folder fitted with the settings of the
+    'Spectrum analysis' tab; the header of each energy comes from a header folder."""
+
+    BASE_COLS = ["file", "E (keV)", "header", "status"]
+
+    def __init__(self, window):
+        super().__init__()
+        self.win = window
+        self.settings = window.settings
+        self.spectrum_path = ""       # (interface shared with FitPage)
+        self.worker = None
+        self.series_worker = None
+        self.entries = []             # dicts: path, file, energy, header, error, row (result)
+        self._build_ui()
+        self.spec_dir.setText(str(self.settings.value("series/spectra_dir", "")))
+        self.filter_edit.setText(str(self.settings.value("series/filter", "*.asc")))
+        self.header_dir.setText(str(self.settings.value("series/header_dir", "")
+                                    or self.settings.value("header_dir", "")))
+        if self.spec_dir.text():
+            self.scan()
+
+    def status(self, msg, ms=5000):
+        self.win.statusBar().showMessage(msg, ms)
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self):
+        panel = QtWidgets.QWidget()
+        pv = QtWidgets.QVBoxLayout(panel)
+        pv.setContentsMargins(4, 4, 4, 4)
+
+        box = QtWidgets.QGroupBox("Spectra")
+        gl = QtWidgets.QGridLayout(box)
+        self.spec_dir = QtWidgets.QLineEdit()
+        self.spec_dir.setPlaceholderText("folder with the spectra of the series")
+        self.spec_dir.editingFinished.connect(self.scan)
+        gl.addWidget(QtWidgets.QLabel("Folder:"), 0, 0)
+        gl.addWidget(self.spec_dir, 0, 1)
+        b = QtWidgets.QToolButton(text="…")
+        b.clicked.connect(lambda: self._choose(self.spec_dir, "Folder with the spectra"))
+        gl.addWidget(b, 0, 2)
+        self.filter_edit = QtWidgets.QLineEdit("*.asc")
+        self.filter_edit.setToolTip("File name patterns, separated by ';' (e.g. *.asc;pleps*.dat)")
+        self.filter_edit.editingFinished.connect(self.scan)
+        gl.addWidget(QtWidgets.QLabel("Files:"), 1, 0)
+        gl.addWidget(self.filter_edit, 1, 1, 1, 2)
+        row = QtWidgets.QHBoxLayout()
+        for text, slot in (("Scan again", self.scan), ("All", lambda: self._check_all(True)),
+                           ("None", lambda: self._check_all(False))):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        gl.addLayout(row, 2, 0, 1, 3)
+        pv.addWidget(box)
+
+        box = QtWidgets.QGroupBox("Header files")
+        gl = QtWidgets.QGridLayout(box)
+        self.header_dir = QtWidgets.QLineEdit()
+        self.header_dir.setPlaceholderText("folder with one header file per energy")
+        self.header_dir.setToolTip("Each spectrum gets the header of its energy from this folder\n"
+                                   "(header_4.00.dat, header4.00.dat, header_4.0.dat, …), e.g. the\n"
+                                   "folder the Resolution function tab wrote its series to")
+        self.header_dir.editingFinished.connect(self.update_headers)
+        gl.addWidget(QtWidgets.QLabel("Folder:"), 0, 0)
+        gl.addWidget(self.header_dir, 0, 1)
+        b = QtWidgets.QToolButton(text="…")
+        b.clicked.connect(lambda: self._choose(self.header_dir, "Folder with the header files"))
+        gl.addWidget(b, 0, 2)
+        self.header_info = QtWidgets.QLabel()
+        gl.addWidget(self.header_info, 1, 0, 1, 3)
+        pv.addWidget(box)
+
+        box = QtWidgets.QGroupBox("Fit settings (from the Spectrum analysis tab)")
+        bl = QtWidgets.QVBoxLayout(box)
+        self.settings_info = QtWidgets.QLabel()
+        self.settings_info.setWordWrap(True)
+        self.settings_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        bl.addWidget(self.settings_info)
+        row = QtWidgets.QHBoxLayout()
+        b = QtWidgets.QPushButton("Set up with selected spectrum")
+        b.setToolTip("Open the selected spectrum in the Spectrum analysis tab to set up\n"
+                     "start values, fit range, cut-outs and background there")
+        b.clicked.connect(self.open_selected)
+        row.addWidget(b)
+        b = QtWidgets.QPushButton("Refresh")
+        b.clicked.connect(self.update_settings_info)
+        row.addWidget(b)
+        bl.addLayout(row)
+        pv.addWidget(box)
+
+        self.run_btn = QtWidgets.QPushButton("Fit series  (F5)")
+        self.run_btn.setMinimumHeight(36)
+        f = self.run_btn.font()
+        f.setBold(True)
+        self.run_btn.setFont(f)
+        self.run_btn.clicked.connect(self.run_fit)
+        pv.addWidget(self.run_btn)
+        row = QtWidgets.QHBoxLayout()
+        self.progress = QtWidgets.QProgressBar()
+        self.progress.setFormat("%v / %m")
+        row.addWidget(self.progress, 1)
+        self.cancel_btn = QtWidgets.QPushButton("Cancel")
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self.cancel)
+        row.addWidget(self.cancel_btn)
+        pv.addLayout(row)
+        pv.addStretch(1)
+
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(panel)
+        scroll.setMinimumWidth(430)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        right = QtWidgets.QSplitter(Qt.Vertical)
+        tw = QtWidgets.QWidget()
+        tl = QtWidgets.QVBoxLayout(tw)
+        tl.setContentsMargins(0, 0, 0, 0)
+        self.table = QtWidgets.QTableWidget(0, len(self.BASE_COLS))
+        self.table.setHorizontalHeaderLabels(self.BASE_COLS)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.table.verticalHeader().setDefaultSectionSize(22)
+        self.table.setToolTip("Tick the spectra to fit. Double-click: open in the Spectrum analysis tab")
+        self.table.cellDoubleClicked.connect(lambda r, c: self.open_selected())
+        tl.addWidget(self.table)
+        row = QtWidgets.QHBoxLayout()
+        self.table_info = QtWidgets.QLabel()
+        row.addWidget(self.table_info, 1)
+        for text, slot in (("Copy table", self.copy_table), ("Save table…", self.save_table),
+                           ("Save plot…", self.save_plot)):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        tl.addLayout(row)
+        right.addWidget(tw)
+        self.figure = Figure(figsize=(8, 3), layout="constrained")
+        self.canvas = FigureCanvasQTAgg(self.figure)
+        draw_lifetime_series(self.figure, [])
+        right.addWidget(self.canvas)
+        right.setSizes([450, 400])
+
+        split = QtWidgets.QSplitter(Qt.Horizontal)
+        split.addWidget(scroll)
+        split.addWidget(right)
+        split.setStretchFactor(1, 1)
+        split.setSizes([440, 1000])
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(split)
+
+    def _choose(self, edit, title):
+        d = QtWidgets.QFileDialog.getExistingDirectory(self, title, edit.text())
+        if d:
+            edit.setText(d)
+            self.scan() if edit is self.spec_dir else self.update_headers()
+
+    def showEvent(self, e):
+        self.update_settings_info()
+        super().showEvent(e)
+
+    # -------------------------------------------------------------- spectra
+    def scan(self):
+        folder = self.spec_dir.text().strip()
+        self.entries = []
+        if os.path.isdir(folder):
+            pats = [p.strip() for p in self.filter_edit.text().split(";") if p.strip()] or ["*"]
+            names = sorted(n for n in os.listdir(folder)
+                           if os.path.isfile(os.path.join(folder, n)) and not n.endswith(fitlog.SUFFIX)
+                           and any(fnmatch.fnmatch(n.lower(), p.lower()) for p in pats))
+            QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                for n in names:
+                    path = os.path.join(folder, n)
+                    try:
+                        spec, _ = fr.load_spectrum(path)
+                        self.entries.append({"path": path, "file": n, "energy": spec.energy})
+                    except fr.PlepsError as e:
+                        self.entries.append({"path": path, "file": n, "energy": np.nan,
+                                             "error": f"not readable: {e}"})
+            finally:
+                QtWidgets.QApplication.restoreOverrideCursor()
+            self.entries.sort(key=lambda x: (np.isnan(x["energy"]), x["energy"], x["file"]))
+            self.settings.setValue("series/spectra_dir", folder)
+            self.settings.setValue("series/filter", self.filter_edit.text())
+        self.update_headers()
+
+    def update_headers(self):
+        folder = self.header_dir.text().strip()
+        self.settings.setValue("series/header_dir", folder)
+        found = 0
+        for e in self.entries:
+            e["header"] = (fr.find_header([folder], e["energy"])
+                           if os.path.isdir(folder) and np.isfinite(e["energy"]) else None)
+            found += e["header"] is not None
+        if not os.path.isdir(folder):
+            self.header_info.setText("⚠ choose the header folder")
+        else:
+            missing = sorted({f"{e['energy']:g}" for e in self.entries
+                              if e["header"] is None and np.isfinite(e["energy"])}, key=float)
+            self.header_info.setText(f"headers for {found} of {len(self.entries)} spectra"
+                                     + (f" – missing: {', '.join(missing)} keV" if missing else ""))
+        self.fill_table()
+
+    def fill_table(self, rows=None):
+        """Spectra list; with rows (series results) the result columns are added."""
+        res_head, res_by_path = [], {}
+        if rows:
+            text = fr.sample_series_table(rows).split("\n")
+            head = text[0].split("\t")
+            keep = [i for i, h in enumerate(head) if h not in ("file", "E (keV)", "header / error")]
+            res_head = [head[i] for i in keep]
+            for r, line in zip(rows, text[1:]):
+                cells = line.split("\t")
+                res_by_path[r["path"]] = [cells[i] for i in keep] if "fit" in r else []
+        checked = {e["path"] for e in self.entries if e.get("checked", True)}
+        t = self.table
+        t.clear()
+        cols = self.BASE_COLS + res_head
+        t.setColumnCount(len(cols))
+        t.setHorizontalHeaderLabels(cols)
+        t.setRowCount(len(self.entries))
+        for i, e in enumerate(self.entries):
+            status = e.get("result_status", "")
+            if e.get("error"):
+                status = e["error"]
+            elif e.get("header") is None:
+                status = "no header for this energy"
+            cells = [e["file"], "" if np.isnan(e["energy"]) else f"{e['energy']:g}",
+                     os.path.basename(e["header"]) if e.get("header") else "—", status]
+            cells += res_by_path.get(e["path"], e.get("result_cells", []))
+            for j, c in enumerate(cells):
+                item = QtWidgets.QTableWidgetItem(c)
+                if j == 0:
+                    item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                    usable = not e.get("error", "").startswith("not readable") and e.get("header")
+                    item.setCheckState(Qt.Checked if usable and e["path"] in checked else Qt.Unchecked)
+                if j == 3 and (e.get("error") or e.get("header") is None):
+                    item.setForeground(QtGui.QColor("#d62728"))
+                    item.setToolTip(c)
+                t.setItem(i, j, item)
+            if e["path"] in res_by_path:
+                e["result_cells"] = res_by_path[e["path"]]
+        t.resizeColumnsToContents()
+        n_ok = sum(1 for e in self.entries if e.get("header") and not e.get("error"))
+        self.table_info.setText(f"{len(self.entries)} spectra, {n_ok} with header")
+
+    def _check_all(self, on):
+        for i in range(self.table.rowCount()):
+            self.table.item(i, 0).setCheckState(Qt.Checked if on else Qt.Unchecked)
+
+    def checked_entries(self):
+        out = []
+        for i, e in enumerate(self.entries):
+            item = self.table.item(i, 0)
+            e["checked"] = item is not None and item.checkState() == Qt.Checked
+            if e["checked"]:
+                out.append(e)
+        return out
+
+    def open_selected(self):
+        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        if not rows and self.entries:
+            rows = [0]
+        if rows:
+            self.win.pages.setCurrentWidget(self.win.sample)
+            self.win.sample.load_spectrum(self.entries[rows[0]]["path"])
+
+    # ------------------------------------------------------------- settings
+    def update_settings_info(self):
+        p = self.win.sample
+        if p.spectrum is None:
+            self.settings_info.setText("<span style='color:#d62728'>Load one spectrum of the series in the "
+                                       "Spectrum analysis tab and set up the fit there (or select a "
+                                       "spectrum here and press 'Set up with selected spectrum').</span>")
+            return
+        try:
+            req = p.build_request()
+        except ValueError as e:
+            self.settings_info.setText(f"<span style='color:#d62728'>⚠ {e}</span>")
+            return
+        comps = ", ".join(f"{c.lifetime:g}{' fixed' if c.fix_lifetime else ''}"
+                          + (f" (I {c.intensity:g} %)" if c.intensity is not None else "") for c in req.components)
+        peak = p.spectrum.peak_channel
+        ps = p.spectrum.channel_width * 1000
+        cuts = ", ".join(f"{a - peak:+d}…{b - peak:+d}" for a, b in req.exclusions) or "none"
+        lo, hi = int(p.bg_lo.value()), int(p.bg_hi.value())
+        free_irf = [k for g in req.gaussians for k, v in g.free.items() if v]
+        self.settings_info.setText(
+            f"set up with <b>{os.path.basename(p.spectrum_path)}</b><br>"
+            f"lifetimes (ps): {comps}<br>"
+            f"fit range: start {req.start_fraction:g} of the peak, stop peak {req.stop_channel - peak:+d} ch "
+            f"({(req.stop_channel - peak) * ps / 1000:+.2f} ns)<br>"
+            f"cut out (ch from the peak): {cuts}<br>"
+            f"background: " + (f"mean of channels {lo}–{hi}" if hi > lo else f"{req.background:g}")
+            + (" (fixed)" if req.fix_background else " (start value)") + "<br>"
+            f"time zero: {'fixed' if req.fixed_t0 is not None else 'free'}; IRF from the header of each energy"
+            + (f", fitted: {', '.join(sorted(set(free_irf)))}" if free_irf else ""))
+
+    # ------------------------------------------------------------------ run
+    def busy(self):
+        return self.series_worker is not None and self.series_worker.isRunning()
+
+    def run_fit(self):
+        if self.busy():
+            return
+        p = self.win.sample
+        sel = self.checked_entries()
+        folder = self.header_dir.text().strip()
+        problems = []
+        if not sel:
+            problems.append("Tick the spectra to fit.")
+        if not os.path.isdir(folder):
+            problems.append("Choose the header folder.")
+        if p.spectrum is None:
+            problems.append("Set up the fit in the Spectrum analysis tab with one spectrum of the series.")
+        try:
+            template = p.build_request() if p.spectrum is not None else None
+        except ValueError as e:
+            problems.append(f"Fit settings: {e}")
+        if problems:
+            self._error("Fit series", "\n".join(problems))
+            return
+        lo, hi = int(p.bg_lo.value()), int(p.bg_hi.value())
+        for e in self.entries:
+            e.pop("result_status", None)
+            e.pop("result_cells", None)
+        self.fill_table()
+        self.progress.setRange(0, len(sel))
+        self.progress.setValue(0)
+        self.run_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(True)
+        self.series_worker = SeriesWorker(
+            fr.sample_series, paths=[e["path"] for e in sel], template=template,
+            template_peak=int(p.spectrum.peak_channel), header_folder=folder,
+            bg_range=(lo, hi) if hi > lo else None)
+        self.series_worker.progress.connect(self._on_progress)
+        self.series_worker.done.connect(self._done)
+        self.series_worker.start()
+
+    def _on_progress(self, i, n, name):
+        self.progress.setValue(i)
+        self.status(f"Series: fitting {name} ({i + 1} of {n})", 0)
+
+    def cancel(self):
+        if self.series_worker is not None:
+            self.series_worker.cancel = True
+            self.status("Series: stopping after the current spectrum…", 0)
+
+    def _done(self, rows):
+        self.run_btn.setEnabled(True)
+        self.cancel_btn.setEnabled(False)
+        self.progress.setValue(self.progress.maximum() if not self.series_worker.cancel else self.progress.value())
+        self.rows = rows
+        p = self.win.sample
+        by_path = {e["path"]: e for e in self.entries}
+        for r in rows:
+            p._log(f"=== series: {r['file']} ===\n" + r.get("log", ""))
+            e = by_path.get(r["path"])
+            if e is not None:
+                e["result_status"] = (f"χ² = {r['chi2']:.3f}" if "fit" in r else "FAILED: " + r.get("error", ""))
+            if "request" in r:
+                d = fitlog.settings_dict("sample", r["request"], r.get("header", ""), r.get("bg_range"))
+                p._write_log(r["path"], r["spectrum"], d, fit=r.get("fit"), error=r.get("error", ""),
+                             note="series", ensure=True)
+        self.fill_table(rows)
+        draw_lifetime_series(self.figure, rows)
+        self.canvas.draw_idle()
+        ok = sum("fit" in r for r in rows)
+        self.status(f"Series done: {ok} of {len(rows)} spectra fitted"
+                    + (" (cancelled)" if self.series_worker.cancel else "") + " – each fit log has the entry", 10000)
+
+    # --------------------------------------------------------------- output
+    def _table_text(self):
+        rows = getattr(self, "rows", None)
+        return fr.sample_series_table(rows) if rows else ""
+
+    def copy_table(self):
+        if self._table_text():
+            QtWidgets.QApplication.clipboard().setText(self._table_text())
+            self.status("Series table copied to the clipboard")
+
+    def save_table(self):
+        if not self._table_text():
+            return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save table", os.path.join(self.spec_dir.text(), "series_results.txt"), "Text (*.txt)")
+        if path:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self._table_text() + "\n")
+            self.status(f"Saved {path}")
+
+    def save_plot(self):
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save plot", os.path.join(self.spec_dir.text(), "series_results.pdf"),
+            "PDF (*.pdf);;PNG (*.png);;SVG (*.svg)")
+        if path:
+            self.figure.savefig(path, dpi=200)
+            self.status(f"Saved {path}")
+
+    # ------------------------------------------------- FitPage interface
+    def handle_drop(self, paths):
+        folders = [x for x in paths if os.path.isdir(x)]
+        if folders:
+            self.spec_dir.setText(folders[0])
+            self.scan()
+
+    def cancel_pick(self):
+        return False
+
+    def save_settings(self):
+        self.settings.setValue("series/spectra_dir", self.spec_dir.text())
+        self.settings.setValue("series/filter", self.filter_edit.text())
+        self.settings.setValue("series/header_dir", self.header_dir.text())
+
+    def _error(self, title, msg):
+        QtWidgets.QMessageBox.warning(self, title, msg)
+
+
 class MainWindow(QtWidgets.QMainWindow):
-    """Two tabs: lifetime analysis of sample spectra, and the resolution function
-    fit with a reference sample (creates the header files the analysis uses)."""
+    """Tabs: lifetime analysis of a sample spectrum, series of spectra with the same
+    settings, and the resolution function fit with a reference sample (creates the
+    header files the analysis uses)."""
 
     def __init__(self):
         super().__init__()
@@ -1755,9 +2130,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.pages = QtWidgets.QTabWidget()
         self.sample = FitPage(self, "sample")
         self.irf = FitPage(self, "irf")
+        self.series = SeriesPage(self)
         self.pages.addTab(self.sample, "Spectrum analysis")
+        self.pages.addTab(self.series, "Series")
         self.pages.addTab(self.irf, "Resolution function")
-        self.pages.setTabToolTip(1, "Fit the resolution function to a reference sample with known\n"
+        self.pages.setTabToolTip(1, "Fit all spectra of a folder with the settings of the Spectrum\n"
+                                    "analysis tab; headers by energy from a header folder")
+        self.pages.setTabToolTip(2, "Fit the resolution function to a reference sample with known\n"
                                     "lifetimes and write header files (one energy or a series)")
         self.pages.currentChanged.connect(self.update_title)
         self.setCentralWidget(self.pages)
@@ -1789,6 +2168,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def closeEvent(self, event):
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("tab", self.pages.currentIndex())
+        self.series.save_settings()
+        if self.series.busy():
+            self.series.series_worker.cancel = True
+            self.series.series_worker.wait(60000)
         for p in (self.sample, self.irf):
             p.save_settings()
             for w in (p.worker, p.series_worker):

@@ -16,8 +16,11 @@ up their header by energy.
 Cut-out ranges: channel ranges (e.g. backscatter peaks) can be left out of the fit, typed in or
 picked in the plot; overlapping ranges are merged.
 
-Series: many spectra fitted with the same settings; each spectrum gets the header of its energy
-from a header folder. Results as table and plots versus energy.
+Series tab: choose the folder with the spectra (file filter, e.g. `*.asc`) and the header folder;
+the table lists every spectrum with its energy and matching header, tick the ones to fit. All are
+fitted with the settings of the Spectrum analysis tab (set up there with one spectrum of the
+series); each spectrum gets the header of its energy. Results as table and plots versus energy,
+and every spectrum's fit log gets the entry. Double-click a row to open it in the analysis tab.
 
 Fit log: next to each spectrum, `<name>_fitlog.txt` is created when the spectrum is loaded for the
 first time. Every fit (single, series, failed) appends its start parameters and results. When a

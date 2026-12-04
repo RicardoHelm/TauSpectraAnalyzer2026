@@ -1,7 +1,7 @@
 """
-Drives the GUI: both tabs (spectrum analysis, resolution function), fits, cut-out
-ranges, fit logs (written, reloaded, last settings restored), both kinds of series,
-bad input. Works on copies of the sample data in dev/screenshots/work, so no fit
+Drives the GUI: all tabs (spectrum analysis, series, resolution function), fits,
+cut-out ranges, fit logs (written, reloaded, last settings restored), the resolution
+function series, the Series tab (spectra folder + header folder), bad input. Works on copies of the sample data in dev/screenshots/work, so no fit
 logs end up in dev/sample_data. Screenshots go to dev/screenshots (not in git).
 
     C:/Users/a/anaconda3/python.exe dev/test_gui.py
@@ -151,7 +151,7 @@ assert all("fit" in x for x in rows), [x.get("error") for x in rows]
 assert sorted(os.listdir(HDR)) == ["header_11.00.dat", "header_2.00.dat", "header_6.00.dat"]
 print(ta.fr.series_table(rows))
 
-# ---------------- series of "sample" spectra with the new headers
+# ---------------- series tab: spectra folder + header folder, settings from the analysis tab
 w.pages.setCurrentWidget(s)
 s.load_spectrum(os.path.join(REF, "reference_2.00keV.asc"))
 s.comp_table.set_rows([[150, False, None], [400, False, None]])
@@ -161,16 +161,39 @@ s.set_exclusions([])
 s.bg_lo.setValue(6144)
 s.bg_hi.setValue(8191)
 s.apply_bg_range()
-s.series_header_dir.setText(HDR)
+ser = w.series
+ser._error = lambda title, msg: errors.append(f"{title}: {msg}")
+w.pages.setCurrentWidget(ser)
+ser.spec_dir.setText(REF)
+ser.filter_edit.setText("*.asc")
+ser.header_dir.setText(HDR)
+ser.scan()
+assert [e["file"] for e in ser.entries] == [os.path.basename(p) for p in sorted(
+    ref_files, key=lambda p: float(p.split("_")[-1][:-7]))], [e["file"] for e in ser.entries]
+assert all(e["header"] for e in ser.entries), ser.header_info.text()
+assert "reference_2.00keV.asc" in ser.settings_info.text()
 before = {p: entries(p) for p in ref_files}
-s.run_sample_series()
-wait(s, series=True)
+ser.table.item(0, 0).setCheckState(QtCore.Qt.Unchecked)   # leave out 2 keV
+ser.run_fit()
+wait(ser, series=True)
 assert not errors, errors
-rows = shown[-1].rows
-assert all("fit" in x for x in rows), [x.get("error") for x in rows]
+rows = ser.rows
+assert len(rows) == 2 and all("fit" in x for x in rows), [x.get("error") for x in rows]
 print(ta.fr.sample_series_table(rows))
-for p in ref_files:
-    assert entries(p) == before[p] + 1, ("series entry missing in fit log", p)
-    assert fitlog.last_settings(p, "sample")["header"].startswith(HDR)
+for e in ser.entries:
+    p = e["path"]
+    n = 0 if e["file"].startswith("reference_2.00") else 1
+    assert entries(p) == before[p] + n, ("series entry in fit log", p)
+    if n:
+        assert fitlog.last_settings(p, "sample")["header"].startswith(HDR)
+        assert e["result_status"].startswith("χ²"), e
+assert ser.table.columnCount() > 4
+w.grab().save(os.path.join(OUT, "4_series_tab.png"))
+# missing header folder gives a message
+ser.header_dir.setText(os.path.join(WORK, "nope"))
+ser.update_headers()
+ser.run_fit()
+assert errors and "header folder" in errors[-1], errors
+errors.clear()
 w.close()
 print("GUI test passed")
