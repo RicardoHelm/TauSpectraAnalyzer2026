@@ -1,9 +1,13 @@
 """
 Tau Spectra Analyzer - GUI for fitting positron lifetime spectra with the pleps library.
 
-Load a PLEPS spectrum (.asc) and a resolution function (header file or start
-values), set lifetime start values, fit range and background, run the fit and
-look at data, model, components and residuals. Results, header and plot can be saved.
+Tab "Spectrum analysis": load a PLEPS spectrum (.asc) and a resolution function
+(header file or start values), set lifetime start values, fit range and background,
+run the fit and look at data, model, components and residuals; save results, header, plot.
+
+Tab "Resolution function": fit the Gaussians of the resolution function to a reference
+sample with known lifetimes (own fit range and settings) and write header files, for one
+spectrum or a series of energies.
 
 Run:  python tau_analyzer.py [spectrum.asc] [header.dat]
 Requires: numpy, scipy, matplotlib, PyQt5
@@ -259,27 +263,47 @@ class PlotToolbar(NavigationToolbar2QT):
         self._on_home()
 
 
-class MainWindow(QtWidgets.QMainWindow):
-    def __init__(self):
+class FitPage(QtWidgets.QWidget):
+    """One tab of the window: spectrum, fit settings, plot and results.
+
+    mode "sample": lifetime analysis of a sample spectrum with a known
+                   resolution function (header file).
+    mode "irf":    resolution function fit with a reference sample of known
+                   lifetimes; writes header files (single or a series)."""
+
+    def __init__(self, window, mode):
         super().__init__()
-        self.setWindowTitle(APP_NAME)
-        self.resize(1450, 900)
-        self.setAcceptDrops(True)
-        self.settings = QtCore.QSettings(SETTINGS_KEY, SETTINGS_KEY)
+        self.win = window
+        self.irf_mode = mode == "irf"
+        self.prefix = "irf/" if self.irf_mode else ""
+        self.settings = window.settings
         self.spectrum = None          # pleps.spectrum
         self.spectrum_path = ""
         self.header_path = ""
+        self.header_rf = None
         self.irf_source = "start values"
         self.fit = None               # last successful pleps.fit
         self.fit_spectrum = None      # spectrum object the fit belongs to
         self.worker = None
+        self.series_worker = None
         self.pick = None              # (kind, first channel or None) while picking in the plot
         self._keep_view = False       # keep zoom on the next redraw
+        self._drawn_xmode = None
         self._redraw_timer = QtCore.QTimer(self, singleShot=True, interval=60)
         self._redraw_timer.timeout.connect(self.redraw)
         self._build_ui()
         self._restore()
         self.redraw()
+
+    # ------------------------------------------------------------- helpers
+    def key(self, name):
+        return self.prefix + name
+
+    def value(self, name, default):
+        return self.settings.value(self.key(name), default)
+
+    def status(self, msg, ms=5000):
+        self.win.statusBar().showMessage(msg, ms)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
@@ -288,9 +312,9 @@ class MainWindow(QtWidgets.QMainWindow):
         pv.setContentsMargins(4, 4, 4, 4)
 
         # ---- spectrum
-        box = QtWidgets.QGroupBox("Spectrum")
+        box = QtWidgets.QGroupBox("Reference spectrum" if self.irf_mode else "Spectrum")
         bl = QtWidgets.QVBoxLayout(box)
-        b = QtWidgets.QPushButton("Open spectrum…")
+        b = QtWidgets.QPushButton("Open reference spectrum…" if self.irf_mode else "Open spectrum…")
         b.clicked.connect(self.open_spectrum_dialog)
         bl.addWidget(b)
         self.spec_info = QtWidgets.QLabel("No spectrum loaded.\nDrop a .asc file on the window.")
@@ -299,154 +323,21 @@ class MainWindow(QtWidgets.QMainWindow):
         bl.addWidget(self.spec_info)
         pv.addWidget(box)
 
-        # ---- resolution function
-        box = QtWidgets.QGroupBox("Resolution function (Gaussians)")
-        bl = QtWidgets.QVBoxLayout(box)
-        row = QtWidgets.QHBoxLayout()
-        b = QtWidgets.QPushButton("Open header…")
-        b.clicked.connect(self.open_header_dialog)
-        row.addWidget(b)
-        self.auto_header_cb = QtWidgets.QCheckBox("Auto-load by energy")
-        self.auto_header_cb.setToolTip("When a spectrum is loaded, look for header<energy>.dat in the\n"
-                                       "folder of the last header and in the spectrum folder.")
-        row.addWidget(self.auto_header_cb)
-        bl.addLayout(row)
-        self.irf_label = QtWidgets.QLabel()
-        self.irf_label.setWordWrap(True)
-        bl.addWidget(self.irf_label)
-        self.irf_table = NumTable([
-            ("FWHM (ps)", "num", "Full width at half maximum of the Gaussian"),
-            ("fit", "check", "Fit this width"),
-            ("weight (%)", "num", "Area weight; all weights must sum to 100 %"),
-            ("fit", "check", "Fit this weight"),
-            ("shift (ps)", "num", "Position relative to time zero"),
-            ("fit", "check", "Fit this shift (one shift must stay fixed unless t0 is fixed)"),
-        ])
-        self.irf_table.changed.connect(self._on_irf_edited)
-        bl.addWidget(self.irf_table)
-        row = QtWidgets.QHBoxLayout()
-        for text, slot in (("+", lambda: self.irf_table.add_row([300.0, False, 0.0, False, 0.0, False])),
-                           ("−", self.irf_table.remove_selected)):
-            b = QtWidgets.QToolButton(text=text)
-            b.clicked.connect(slot)
-            row.addWidget(b)
-        self.irf_sum = QtWidgets.QLabel()
-        row.addWidget(self.irf_sum, 1)
-        b = QtWidgets.QPushButton("Reload header")
-        b.setToolTip("Discard edits and load the values of the header file again")
-        b.clicked.connect(lambda: self.header_path and self.load_header(self.header_path))
-        row.addWidget(b)
-        bl.addLayout(row)
-        pv.addWidget(box)
-
-        # ---- resolution function fit with a reference sample
-        box = QtWidgets.QGroupBox("Resolution function fit (reference sample)")
-        box.setToolTip("Fit the Gaussians of the resolution function to a reference sample with\n"
-                       "known lifetimes and save the result as header file(s).")
-        gl = QtWidgets.QGridLayout(box)
-        self.ref_combo = QtWidgets.QComboBox()
-        self.ref_combo.setEditable(True)
-        self.ref_combo.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
-        self.ref_combo.setToolTip("Reference sample; type a new name and press Save to add one")
-        self.ref_combo.activated.connect(self._on_ref_selected)
-        gl.addWidget(QtWidgets.QLabel("Reference:"), 0, 0)
-        gl.addWidget(self.ref_combo, 0, 1, 1, 2)
-        row = QtWidgets.QHBoxLayout()
-        for text, slot in (("Save", self.save_reference), ("Delete", self.delete_reference)):
-            b = QtWidgets.QPushButton(text)
-            b.clicked.connect(slot)
-            row.addWidget(b)
-        gl.addLayout(row, 0, 3)
-        self.ref_lifetimes = QtWidgets.QLineEdit()
-        self.ref_lifetimes.setPlaceholderText("e.g. 178, 380")
-        self.ref_lifetimes.setToolTip("Known lifetimes of the reference sample (ps); fixed in the fit")
-        gl.addWidget(QtWidgets.QLabel("Lifetimes (ps):"), 1, 0)
-        gl.addWidget(self.ref_lifetimes, 1, 1, 1, 3)
-        self.ref_intensities = QtWidgets.QLineEdit()
-        self.ref_intensities.setPlaceholderText("free (empty) or e.g. 80, 20")
-        self.ref_intensities.setToolTip("Known intensities (%), one per lifetime; leave empty to fit them")
-        gl.addWidget(QtWidgets.QLabel("Intensities (%):"), 2, 0)
-        gl.addWidget(self.ref_intensities, 2, 1, 1, 3)
-        self.irf_n = QtWidgets.QSpinBox()
-        self.irf_n.setRange(1, 7)
-        self.irf_n.setValue(3)
-        self.irf_fwhm0 = spin(10, 5000, 250, 0, 10, " ps")
-        self.irf_fwhm0.setToolTip("Start FWHM; the other Gaussians start wider and weaker")
-        gl.addWidget(QtWidgets.QLabel("Gaussians:"), 3, 0)
-        row = QtWidgets.QHBoxLayout()
-        row.addWidget(self.irf_n)
-        row.addWidget(QtWidgets.QLabel("start FWHM"))
-        row.addWidget(self.irf_fwhm0, 1)
-        gl.addLayout(row, 3, 1, 1, 3)
-        row = QtWidgets.QHBoxLayout()
-        self.irf_free = {}
-        for key, text in (("fwhms", "widths"), ("amps", "weights"), ("shifts", "shifts")):
-            cb = QtWidgets.QCheckBox(text)
-            cb.setChecked(True)
-            self.irf_free[key] = cb
-            row.addWidget(cb)
-        row.addStretch(1)
-        gl.addWidget(QtWidgets.QLabel("Fit:"), 4, 0)
-        gl.addLayout(row, 4, 1, 1, 3)
-        self.irf_start_frac = spin(0.0001, 1.0, 0.0004, 4, 0.0001)
-        self.irf_start_frac.setToolTip("Start fraction of the peak for the IRF fit; low, so the rising\n"
-                                       "edge (which shows the resolution best) is in the fit")
-        gl.addWidget(QtWidgets.QLabel("Start fraction:"), 5, 0)
-        gl.addWidget(self.irf_start_frac, 5, 1)
-        self.header_pattern = QtWidgets.QLineEdit(fr.DEFAULT_HEADER_PATTERN)
-        self.header_pattern.setToolTip("Header file name: {E} = energy in keV (e.g. {E:.2f} → 4.00),\n"
-                                       "{name} = sample name")
-        gl.addWidget(QtWidgets.QLabel("Header name:"), 6, 0)
-        gl.addWidget(self.header_pattern, 6, 1, 1, 3)
-        row = QtWidgets.QHBoxLayout()
-        b = QtWidgets.QPushButton("Set up IRF fit")
-        b.setToolTip("Put the reference lifetimes (fixed) and IRF start values into the tables;\n"
-                     "then check fit range and background and press Run fit")
-        b.clicked.connect(self.setup_irf_fit)
-        row.addWidget(b)
-        b = QtWidgets.QPushButton("Fit series…")
-        b.setToolTip("Fit several reference spectra (e.g. all energies) with the current settings\n"
-                     "and write one header file each. Stop channel and exclusions keep their\n"
-                     "distance to the peak, the background is the mean of the background range.")
-        b.clicked.connect(self.run_irf_series)
-        row.addWidget(b)
-        b = QtWidgets.QPushButton("Restore sample")
-        b.setToolTip("Put back the lifetime components and start fraction from before 'Set up IRF fit'")
-        b.clicked.connect(self.restore_sample_setup)
-        row.addWidget(b)
-        gl.addLayout(row, 7, 0, 1, 4)
-        pv.addWidget(box)
-
-        # ---- lifetime components
-        box = QtWidgets.QGroupBox("Lifetime components")
-        bl = QtWidgets.QVBoxLayout(box)
-        self.comp_table = NumTable([
-            ("τ (ps)", "num", "Start value of the lifetime (or its value if fixed)"),
-            ("fix τ", "check", "Keep this lifetime fixed"),
-            ("I (%)", "num", "Fixed intensity in %; leave empty for a free intensity"),
-        ])
-        self.comp_table.changed.connect(self._settings_changed)
-        bl.addWidget(self.comp_table)
-        row = QtWidgets.QHBoxLayout()
-        for text, slot in (("+", lambda: self.comp_table.add_row([1000.0, False, None])),
-                           ("−", self.comp_table.remove_selected)):
-            b = QtWidgets.QToolButton(text=text)
-            b.clicked.connect(slot)
-            row.addWidget(b)
-        row.addStretch(1)
-        b = QtWidgets.QPushButton("Use fit results")
-        b.setToolTip("Copy the fitted lifetimes and IRF values into the start values")
-        b.clicked.connect(self.use_results)
-        row.addWidget(b)
-        bl.addLayout(row)
-        pv.addWidget(box)
+        if self.irf_mode:
+            self._build_reference_box(pv)
+        self._build_irf_box(pv)
+        if not self.irf_mode:
+            self._build_components_box(pv)
 
         # ---- fit range
         box = QtWidgets.QGroupBox("Fit range")
         fl = QtWidgets.QGridLayout(box)
-        self.start_frac = spin(0.0001, 1.0, 0.5, 4, 0.05)
+        self.start_frac = spin(0.0001, 1.0, 0.0004 if self.irf_mode else 0.5, 4, 0.0001 if self.irf_mode else 0.05)
         self.start_frac.setToolTip("The fit starts at the first channel left of the peak where the\n"
-                                   "counts fall to this fraction of the peak.")
+                                   "counts fall to this fraction of the peak."
+                                   + ("\nFor the resolution function keep it low, so the rising\n"
+                                      "edge (which shows the resolution best) is in the fit."
+                                      if self.irf_mode else ""))
         self.start_ch_label = QtWidgets.QLabel()
         fl.addWidget(QtWidgets.QLabel("Start at fraction of peak:"), 0, 0)
         fl.addWidget(self.start_frac, 0, 1)
@@ -455,12 +346,14 @@ class MainWindow(QtWidgets.QMainWindow):
         fl.addWidget(QtWidgets.QLabel("Stop channel:"), 1, 0)
         fl.addWidget(self.stop_ch, 1, 1)
         fl.addWidget(self._pick_button("stop", "Click in the plot to set the stop channel"), 1, 2)
+        self.stop_label = QtWidgets.QLabel()
+        fl.addWidget(self.stop_label, 2, 1, 1, 2)
         self.excl_edit = QtWidgets.QLineEdit()
         self.excl_edit.setPlaceholderText("e.g. 3000-3100, 5200-5300")
         self.excl_edit.setToolTip("Channel ranges left out of the fit")
-        fl.addWidget(QtWidgets.QLabel("Exclude channels:"), 2, 0)
-        fl.addWidget(self.excl_edit, 2, 1)
-        fl.addWidget(self._pick_button("excl", "Click twice in the plot to add an exclusion range"), 2, 2)
+        fl.addWidget(QtWidgets.QLabel("Exclude channels:"), 3, 0)
+        fl.addWidget(self.excl_edit, 3, 1)
+        fl.addWidget(self._pick_button("excl", "Click twice in the plot to add an exclusion range"), 3, 2)
         for w in (self.start_frac, self.stop_ch):
             w.valueChanged.connect(self._settings_changed)
         self.excl_edit.editingFinished.connect(self._settings_changed)
@@ -501,14 +394,17 @@ class MainWindow(QtWidgets.QMainWindow):
             w.toggled.connect(self._settings_changed)
         pv.addWidget(box)
 
-        self.fit_btn = QtWidgets.QPushButton("Run fit  (F5)")
+        self.fit_btn = QtWidgets.QPushButton("Fit resolution function  (F5)" if self.irf_mode
+                                             else "Run fit  (F5)")
         self.fit_btn.setMinimumHeight(36)
         f = self.fit_btn.font()
         f.setBold(True)
         self.fit_btn.setFont(f)
         self.fit_btn.clicked.connect(self.run_fit)
-        QtWidgets.QShortcut(QtGui.QKeySequence("F5"), self, activated=self.run_fit)
         pv.addWidget(self.fit_btn)
+
+        if self.irf_mode:
+            self._build_series_box(pv)
         pv.addStretch(1)
 
         scroll = QtWidgets.QScrollArea()
@@ -524,6 +420,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.figure = Figure(figsize=(8, 6), layout="none")
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.canvas.mpl_connect("button_press_event", self._on_plot_click)
+        self.canvas.mpl_connect("key_press_event", lambda e: e.key == "escape" and self.cancel_pick())
         self.toolbar = PlotToolbar(self.canvas, self, self._home)
         opts = QtWidgets.QHBoxLayout()
         opts.addWidget(QtWidgets.QLabel("X axis:"))
@@ -537,7 +434,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cb_legend = QtWidgets.QCheckBox("legend")
         self.cb_logy = QtWidgets.QCheckBox("log y")
         self.cb_fitrange = QtWidgets.QCheckBox("zoom to fit range")
-        for cb, on in ((self.cb_components, True), (self.cb_irf, False), (self.cb_legend, True),
+        for cb, on in ((self.cb_components, True), (self.cb_irf, self.irf_mode), (self.cb_legend, True),
                        (self.cb_logy, True), (self.cb_fitrange, True)):
             cb.setChecked(on)
             cb.toggled.connect(self.redraw)
@@ -559,19 +456,28 @@ class MainWindow(QtWidgets.QMainWindow):
         self.res_summary.setWordWrap(True)
         res_row = QtWidgets.QHBoxLayout()
         res_row.addWidget(self.res_summary, 1)
-        self.res_table = QtWidgets.QTableWidget(0, 2)
-        self.res_table.setHorizontalHeaderLabels(["τ (ps)", "I (%)"])
+        cols = ["FWHM (ps)", "weight (%)", "shift (ps)"] if self.irf_mode else ["τ (ps)", "I (%)"]
+        self.res_table = QtWidgets.QTableWidget(0, len(cols))
+        self.res_table.setHorizontalHeaderLabels(cols)
         self.res_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
         self.res_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.res_table.verticalHeader().setDefaultSectionSize(22)
         res_row.addWidget(self.res_table, 1)
         rl.addLayout(res_row, 1)
         row = QtWidgets.QHBoxLayout()
-        for text, slot, tip in (
-                ("Copy results", self.copy_results, "Copy all values as a tab-separated table (Excel)"),
-                ("Save results…", self.save_results, "Fit settings and results as text (pleps fit.save)"),
-                ("Save header…", self.save_header, "PLEPS header file with the fitted IRF and lifetimes"),
-                ("Save plot…", self.save_plot, "Save the figure (PDF, PNG, SVG)")):
+        buttons = [("Copy results", self.copy_results, "Copy all values as a tab-separated table (Excel)")]
+        if self.irf_mode:
+            buttons += [("Use as start values", self.use_results,
+                         "Copy the fitted Gaussians into the start value table"),
+                        ("Save header…", self.save_header,
+                         "PLEPS header file with the fitted resolution function")]
+        else:
+            buttons += [("Save results…", self.save_results,
+                         "Fit settings and results as text (pleps fit.save)"),
+                        ("Save header…", self.save_header,
+                         "PLEPS header file with the fitted IRF and lifetimes")]
+        buttons.append(("Save plot…", self.save_plot, "Save the figure (PDF, PNG, SVG)"))
+        for text, slot, tip in buttons:
             b = QtWidgets.QPushButton(text)
             b.setToolTip(tip)
             b.clicked.connect(slot)
@@ -593,8 +499,161 @@ class MainWindow(QtWidgets.QMainWindow):
         self.main_split.addWidget(scroll)
         self.main_split.addWidget(self.right_split)
         self.main_split.setStretchFactor(1, 1)
-        self.setCentralWidget(self.main_split)
-        self.statusBar()
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.main_split)
+
+    def _build_reference_box(self, pv):
+        box = QtWidgets.QGroupBox("Reference sample (known lifetimes)")
+        gl = QtWidgets.QGridLayout(box)
+        self.ref_combo = QtWidgets.QComboBox()
+        self.ref_combo.setEditable(True)
+        self.ref_combo.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
+        self.ref_combo.setToolTip("Reference sample; type a new name and press Save to add one")
+        self.ref_combo.activated.connect(self._on_ref_selected)
+        gl.addWidget(QtWidgets.QLabel("Reference:"), 0, 0)
+        gl.addWidget(self.ref_combo, 0, 1)
+        row = QtWidgets.QHBoxLayout()
+        for text, slot in (("Save", self.save_reference), ("Delete", self.delete_reference)):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        gl.addLayout(row, 0, 2)
+        self.ref_lifetimes = QtWidgets.QLineEdit()
+        self.ref_lifetimes.setPlaceholderText("e.g. 178, 380")
+        self.ref_lifetimes.setToolTip("Known lifetimes of the reference sample (ps); fixed in the fit")
+        gl.addWidget(QtWidgets.QLabel("Lifetimes (ps):"), 1, 0)
+        gl.addWidget(self.ref_lifetimes, 1, 1, 1, 2)
+        self.ref_intensities = QtWidgets.QLineEdit()
+        self.ref_intensities.setPlaceholderText("free (empty) or e.g. 80, 20")
+        self.ref_intensities.setToolTip("Known intensities (%), one per lifetime; leave empty to fit them")
+        gl.addWidget(QtWidgets.QLabel("Intensities (%):"), 2, 0)
+        gl.addWidget(self.ref_intensities, 2, 1, 1, 2)
+        for w in (self.ref_lifetimes, self.ref_intensities):
+            w.editingFinished.connect(self._settings_changed)
+        pv.addWidget(box)
+
+    def _build_irf_box(self, pv):
+        title = "Resolution function start values" if self.irf_mode else "Resolution function (Gaussians)"
+        box = QtWidgets.QGroupBox(title)
+        bl = QtWidgets.QVBoxLayout(box)
+        if self.irf_mode:
+            row = QtWidgets.QHBoxLayout()
+            row.addWidget(QtWidgets.QLabel("Gaussians:"))
+            self.irf_n = QtWidgets.QSpinBox()
+            self.irf_n.setRange(1, 7)
+            self.irf_n.setValue(3)
+            row.addWidget(self.irf_n)
+            row.addWidget(QtWidgets.QLabel("start FWHM:"))
+            self.irf_fwhm0 = spin(10, 5000, 250, 0, 10, " ps")
+            self.irf_fwhm0.setToolTip("Start FWHM; the other Gaussians start wider and weaker")
+            row.addWidget(self.irf_fwhm0, 1)
+            bl.addLayout(row)
+            row = QtWidgets.QHBoxLayout()
+            row.addWidget(QtWidgets.QLabel("Fit:"))
+            self.irf_free = {}
+            for key, text in (("fwhms", "widths"), ("amps", "weights"), ("shifts", "shifts")):
+                cb = QtWidgets.QCheckBox(text)
+                cb.setChecked(True)
+                self.irf_free[key] = cb
+                row.addWidget(cb)
+            row.addStretch(1)
+            bl.addLayout(row)
+            row = QtWidgets.QHBoxLayout()
+            b = QtWidgets.QPushButton("Generate start values")
+            b.setToolTip("Fill the table with start values from the settings above.\n"
+                         "With a free t0 the shift of Gaussian 1 stays fixed (time origin).")
+            b.clicked.connect(self.generate_start_values)
+            row.addWidget(b)
+            b = QtWidgets.QPushButton("Load header…")
+            b.setToolTip("Use the Gaussians of an existing header as start values")
+            b.clicked.connect(self.open_header_dialog)
+            row.addWidget(b)
+            bl.addLayout(row)
+        else:
+            row = QtWidgets.QHBoxLayout()
+            b = QtWidgets.QPushButton("Open header…")
+            b.clicked.connect(self.open_header_dialog)
+            row.addWidget(b)
+            self.auto_header_cb = QtWidgets.QCheckBox("Auto-load by energy")
+            self.auto_header_cb.setToolTip("When a spectrum is loaded, look for a header with its energy in\n"
+                                           "the header folder (last header loaded or saved, also by the\n"
+                                           "Resolution function tab) and in the spectrum folder.")
+            row.addWidget(self.auto_header_cb)
+            bl.addLayout(row)
+        self.irf_label = QtWidgets.QLabel()
+        self.irf_label.setWordWrap(True)
+        bl.addWidget(self.irf_label)
+        self.irf_table = NumTable([
+            ("FWHM (ps)", "num", "Full width at half maximum of the Gaussian"),
+            ("fit", "check", "Fit this width"),
+            ("weight (%)", "num", "Area weight; all weights must sum to 100 %"),
+            ("fit", "check", "Fit this weight"),
+            ("shift (ps)", "num", "Position relative to time zero"),
+            ("fit", "check", "Fit this shift (one shift must stay fixed unless t0 is fixed)"),
+        ])
+        self.irf_table.changed.connect(self._on_irf_edited)
+        bl.addWidget(self.irf_table)
+        row = QtWidgets.QHBoxLayout()
+        for text, slot in (("+", lambda: self.irf_table.add_row([300.0, False, 0.0, False, 0.0, False])),
+                           ("−", self.irf_table.remove_selected)):
+            b = QtWidgets.QToolButton(text=text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        self.irf_sum = QtWidgets.QLabel()
+        row.addWidget(self.irf_sum, 1)
+        if not self.irf_mode:
+            b = QtWidgets.QPushButton("Reload header")
+            b.setToolTip("Discard edits and load the values of the header file again")
+            b.clicked.connect(lambda: self.header_path and self.load_header(self.header_path))
+            row.addWidget(b)
+        bl.addLayout(row)
+        pv.addWidget(box)
+
+    def _build_components_box(self, pv):
+        box = QtWidgets.QGroupBox("Lifetime components")
+        bl = QtWidgets.QVBoxLayout(box)
+        self.comp_table = NumTable([
+            ("τ (ps)", "num", "Start value of the lifetime (or its value if fixed)"),
+            ("fix τ", "check", "Keep this lifetime fixed"),
+            ("I (%)", "num", "Fixed intensity in %; leave empty for a free intensity"),
+        ])
+        self.comp_table.changed.connect(self._settings_changed)
+        bl.addWidget(self.comp_table)
+        row = QtWidgets.QHBoxLayout()
+        for text, slot in (("+", lambda: self.comp_table.add_row([1000.0, False, None])),
+                           ("−", self.comp_table.remove_selected)):
+            b = QtWidgets.QToolButton(text=text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        row.addStretch(1)
+        b = QtWidgets.QPushButton("Use fit results")
+        b.setToolTip("Copy the fitted lifetimes (and IRF values, if fitted) into the start values")
+        b.clicked.connect(self.use_results)
+        row.addWidget(b)
+        bl.addLayout(row)
+        pv.addWidget(box)
+
+    def _build_series_box(self, pv):
+        box = QtWidgets.QGroupBox("Header files")
+        gl = QtWidgets.QGridLayout(box)
+        self.header_pattern = QtWidgets.QLineEdit(fr.DEFAULT_HEADER_PATTERN)
+        self.header_pattern.setToolTip("Header file name: {E} = energy in keV (e.g. {E:.2f} → 4.00),\n"
+                                       "{name} = sample name")
+        gl.addWidget(QtWidgets.QLabel("File name:"), 0, 0)
+        gl.addWidget(self.header_pattern, 0, 1)
+        self.chain_cb = QtWidgets.QCheckBox("each fit starts from the previous result")
+        self.chain_cb.setChecked(True)
+        self.chain_cb.setToolTip("Series: spectra are fitted in order of energy; with this option the\n"
+                                 "fitted Gaussians of one energy are the start values of the next")
+        gl.addWidget(self.chain_cb, 1, 0, 1, 2)
+        b = QtWidgets.QPushButton("Fit series…")
+        b.setToolTip("Fit several reference spectra (e.g. all energies) with the current settings\n"
+                     "and write one header file each. Stop channel and exclusions keep their\n"
+                     "distance to the peak, the background is the mean of the background range.")
+        b.clicked.connect(self.run_irf_series)
+        gl.addWidget(b, 2, 0, 1, 2)
+        pv.addWidget(box)
 
     def _pick_button(self, kind, tip):
         b = QtWidgets.QToolButton(text="⌖ pick")
@@ -605,77 +664,69 @@ class MainWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------ settings
     def _restore(self):
         s = self.settings
-        geo = s.value("geometry")
-        if geo is not None:
-            self.restoreGeometry(geo)
         self.main_split.setSizes([440, 1000])
         self.right_split.setSizes([620, 260])
-        for key, split in (("main_split", self.main_split), ("right_split", self.right_split)):
-            state = s.value(key)
+        for name, split in (("main_split", self.main_split), ("right_split", self.right_split)):
+            state = self.value(name, None)
             if state is not None:
                 split.restoreState(state)
-        self.start_frac.setValue(float(s.value("start_fraction", 0.5)))
-        self.auto_header_cb.setChecked(str(s.value("auto_header", "true")).lower() == "true")
-        self.bg_fixed.setChecked(str(s.value("bg_fixed", "true")).lower() == "true")
-        try:
-            refs = json.loads(str(s.value("references", "")) or "null")
-        except ValueError:
-            refs = None
-        self.references = refs if isinstance(refs, dict) and refs else dict(DEFAULT_REFERENCES)
-        self._fill_ref_combo(str(s.value("reference", "")))
-        self.irf_n.setValue(int(s.value("irf_n", 3)))
-        self.irf_fwhm0.setValue(float(s.value("irf_fwhm0", 250)))
-        self.irf_start_frac.setValue(float(s.value("irf_start_fraction", 0.0004)))
-        self.header_pattern.setText(str(s.value("header_pattern", fr.DEFAULT_HEADER_PATTERN)))
-        for key, cb in self.irf_free.items():
-            cb.setChecked(str(s.value(f"irf_free_{key}", "true")).lower() == "true")
-        self._sample_setup = None     # components etc. saved by 'Set up IRF fit'
-        comps = s.value("components")
-        try:
-            rows = [[float(t), f == "1", None if i == "" else float(i)]
-                    for t, f, i in (c.split("|") for c in comps.split(";"))] if comps else None
-        except ValueError:
-            rows = None
-        self.comp_table.set_rows(rows or [[c.lifetime, c.fix_lifetime, c.intensity]
-                                          for c in DEFAULT_COMPONENTS])
-        self._set_gaussians(DEFAULT_GAUSSIANS, "start values")
+        self.start_frac.setValue(float(self.value("start_fraction", 0.0004 if self.irf_mode else 0.5)))
+        self.bg_fixed.setChecked(str(self.value("bg_fixed", "true")).lower() == "true")
+        if self.irf_mode:
+            try:
+                refs = json.loads(str(s.value("references", "")) or "null")
+            except ValueError:
+                refs = None
+            self.references = refs if isinstance(refs, dict) and refs else dict(DEFAULT_REFERENCES)
+            self._fill_ref_combo(str(s.value("reference", "")))
+            self.irf_n.setValue(int(self.value("irf_n", 3)))
+            self.irf_fwhm0.setValue(float(self.value("irf_fwhm0", 250)))
+            self.header_pattern.setText(str(self.value("header_pattern", fr.DEFAULT_HEADER_PATTERN)))
+            self.chain_cb.setChecked(str(self.value("chain", "true")).lower() == "true")
+            for k, cb in self.irf_free.items():
+                cb.setChecked(str(self.value(f"irf_free_{k}", "true")).lower() == "true")
+            self.generate_start_values()
+        else:
+            self.auto_header_cb.setChecked(str(self.value("auto_header", "true")).lower() == "true")
+            comps = self.value("components", "")
+            try:
+                rows = [[float(t), f == "1", None if i == "" else float(i)]
+                        for t, f, i in (c.split("|") for c in comps.split(";"))] if comps else None
+            except ValueError:
+                rows = None
+            self.comp_table.set_rows(rows or [[c.lifetime, c.fix_lifetime, c.intensity]
+                                              for c in DEFAULT_COMPONENTS])
+            self._set_gaussians(DEFAULT_GAUSSIANS, "start values")
 
-    def closeEvent(self, event):
+    def save_settings(self):
         s = self.settings
-        s.setValue("geometry", self.saveGeometry())
-        s.setValue("main_split", self.main_split.saveState())
-        s.setValue("right_split", self.right_split.saveState())
-        s.setValue("start_fraction", self.start_frac.value())
-        s.setValue("auto_header", self.auto_header_cb.isChecked())
-        s.setValue("bg_fixed", self.bg_fixed.isChecked())
-        s.setValue("references", json.dumps(self.references))
-        s.setValue("reference", self.ref_combo.currentText())
-        s.setValue("irf_n", self.irf_n.value())
-        s.setValue("irf_fwhm0", self.irf_fwhm0.value())
-        s.setValue("irf_start_fraction", self.irf_start_frac.value())
-        s.setValue("header_pattern", self.header_pattern.text())
-        for key, cb in self.irf_free.items():
-            s.setValue(f"irf_free_{key}", cb.isChecked())
-        if self._sample_setup is not None:
-            # leave the window with the sample components, not the reference ones
-            self.restore_sample_setup()
-        try:
-            s.setValue("components", ";".join(
-                f"{c.lifetime}|{int(c.fix_lifetime)}|{'' if c.intensity is None else c.intensity}"
-                for c in self.read_components()))
-        except ValueError:
-            pass
-        if self.worker is not None and self.worker.isRunning():
-            self.worker.wait(30000)
-        super().closeEvent(event)
+        s.setValue(self.key("main_split"), self.main_split.saveState())
+        s.setValue(self.key("right_split"), self.right_split.saveState())
+        s.setValue(self.key("start_fraction"), self.start_frac.value())
+        s.setValue(self.key("bg_fixed"), self.bg_fixed.isChecked())
+        if self.irf_mode:
+            s.setValue("references", json.dumps(self.references))
+            s.setValue("reference", self.ref_combo.currentText())
+            s.setValue(self.key("irf_n"), self.irf_n.value())
+            s.setValue(self.key("irf_fwhm0"), self.irf_fwhm0.value())
+            s.setValue(self.key("header_pattern"), self.header_pattern.text())
+            s.setValue(self.key("chain"), self.chain_cb.isChecked())
+            for k, cb in self.irf_free.items():
+                s.setValue(self.key(f"irf_free_{k}"), cb.isChecked())
+        else:
+            s.setValue(self.key("auto_header"), self.auto_header_cb.isChecked())
+            try:
+                s.setValue(self.key("components"), ";".join(
+                    f"{c.lifetime}|{int(c.fix_lifetime)}|{'' if c.intensity is None else c.intensity}"
+                    for c in self.read_components()))
+            except ValueError:
+                pass
+
+    def busy(self):
+        return any(w is not None and w.isRunning() for w in (self.worker, self.series_worker))
 
     # ----------------------------------------------------------- loading
-    def dragEnterEvent(self, e):
-        if e.mimeData().hasUrls():
-            e.acceptProposedAction()
-
-    def dropEvent(self, e):
-        paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+    def handle_drop(self, paths):
         headers = [p for p in paths if os.path.basename(p).lower().startswith("header")]
         spectra = [p for p in paths if p not in headers]
         if spectra:
@@ -685,7 +736,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def open_spectrum_dialog(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, "Open spectrum", str(self.settings.value("spectrum_dir", "")), SPECTRUM_FILTER)
+            self, "Open spectrum", str(self.value("spectrum_dir", "")), SPECTRUM_FILTER)
         if path:
             self.load_spectrum(path)
 
@@ -705,18 +756,25 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self._log(log)
         self.spectrum, self.spectrum_path = spec, path
-        self.settings.setValue("spectrum_dir", os.path.dirname(path))
+        self.settings.setValue(self.key("spectrum_dir"), os.path.dirname(path))
         n = len(spec.spect)
         self.spec_info.setText(
             f"<b>{os.path.basename(path)}</b><br>Sample: {spec.name}<br>"
             f"Energy: {spec.energy:g} keV &nbsp; Channel width: {spec.channel_width * 1000:g} ps<br>"
             f"Channels: {n} &nbsp; Peak: {spec.peak_channel} &nbsp; Counts: {int(np.sum(spec.spect)):,}")
-        self.setWindowTitle(f"{APP_NAME} – {os.path.basename(path)}")
+        self.win.update_title()
         # sensible defaults for this spectrum
         for w in (self.stop_ch, self.bg_lo, self.bg_hi):
             w.blockSignals(True)
             w.setMaximum(n - 1)
-        if not self.stop_ch.value() or self.stop_ch.value() <= spec.peak_channel or self.stop_ch.value() >= n:
+        if self.irf_mode:
+            # the reference decays fast: stop about 10 longest lifetimes after the peak
+            try:
+                tau_max = max(self.read_reference()[0])
+            except ValueError:
+                tau_max = 400.0
+            self.stop_ch.setValue(min(n - 1, spec.peak_channel + int(10 * tau_max / (spec.channel_width * 1000))))
+        elif not self.stop_ch.value() or self.stop_ch.value() <= spec.peak_channel or self.stop_ch.value() >= n:
             self.stop_ch.setValue(min(n - 1, spec.peak_channel + int(0.6 * (n - spec.peak_channel))))
         if self.bg_hi.value() <= self.bg_lo.value() or self.bg_hi.value() >= n:
             # the last quarter of the spectrum, usually flat background
@@ -729,15 +787,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.apply_bg_range(quiet=True)
         self.fit = None
         self._show_results()
-        if self.auto_header_cb.isChecked():
+        if not self.irf_mode and self.auto_header_cb.isChecked():
             folders = [str(self.settings.value("header_dir", "")), os.path.dirname(path),
                        os.path.join(os.path.dirname(os.path.dirname(path)), "Header_Files")]
             header = fr.find_header(folders, spec.energy)
             if header and os.path.abspath(header) != os.path.abspath(self.header_path or ""):
                 self.load_header(header)
         self._on_irf_edited(edited=False)     # refreshes the header / spectrum mismatch warning
+        self._settings_changed()
+        self._keep_view = False
         self.redraw()
-        self.statusBar().showMessage(f"Loaded {path}", 5000)
+        self.status(f"Loaded {path}")
 
     def load_header(self, path):
         try:
@@ -749,10 +809,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self._log(log)
         self.header_path = path
         self.header_rf = rf
-        self.settings.setValue("header_dir", os.path.dirname(path))
-        gauss = [fr.IrfGaussian(w, a, s) for w, a, s in zip(rf.fwhms, rf.amps, rf.shifts)]
-        self._set_gaussians(gauss, "header")
-        self.statusBar().showMessage(f"Loaded header {path}", 5000)
+        if not self.irf_mode:
+            self.settings.setValue("header_dir", os.path.dirname(path))
+        if self.irf_mode:
+            # start values: keep the 'fit' choices of the settings above
+            free = {k: cb.isChecked() for k, cb in self.irf_free.items()}
+            gauss = []
+            for j, (w, a, s) in enumerate(zip(rf.fwhms, rf.amps, rf.shifts)):
+                f = dict(free)
+                if len(rf.amps) == 1:
+                    f["amps"] = False
+                if j == 0 and not self.t0_fixed.isChecked():
+                    f["shifts"] = False
+                gauss.append(fr.IrfGaussian(w, a, s, f))
+            self._set_gaussians(gauss, "header")
+        else:
+            self._set_gaussians([fr.IrfGaussian(w, a, s) for w, a, s in zip(rf.fwhms, rf.amps, rf.shifts)],
+                                "header")
+        self.status(f"Loaded header {path}")
 
     def _set_gaussians(self, gaussians, source):
         self.irf_table.blockSignals(True)
@@ -763,18 +837,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self._on_irf_edited(edited=False)
 
     def _on_irf_edited(self, edited=True):
-        if edited and self.irf_source == "header":
-            self.irf_source = "header (edited)"
+        if edited and self.irf_source in ("header", "fit result", "generated"):
+            self.irf_source += " (edited)"
         try:
             total = sum(self.irf_table.value(r, 2) or 0 for r in range(self.irf_table.rowCount()))
             ok = abs(total - 100) <= 0.5
             self.irf_sum.setText(f"Σ weights = {total:.3f} %" + ("" if ok else "  ⚠ must be 100 %"))
         except ValueError:
             self.irf_sum.setText("⚠ invalid number")
-        if self.irf_source.startswith("header"):
-            text = f"From {os.path.basename(self.header_path)}"
-            if self.irf_source != "header":
-                text += " (edited)"
+        src = self.irf_source
+        if src.startswith("header"):
+            text = f"From {os.path.basename(self.header_path)}" + (" (edited)" if src.endswith("(edited)") else "")
+        elif src.startswith("fit result"):
+            text = "From the last fit" + (" (edited)" if src.endswith("(edited)") else "")
+        elif src.startswith("generated"):
+            text = "Generated start values" + (" (edited)" if src.endswith("(edited)") else "")
         else:
             text = "Start values (no header loaded)"
         self.irf_label.setText(text)
@@ -782,8 +859,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._settings_changed()
 
     def _check_header_match(self):
-        rf = getattr(self, "header_rf", None)
-        if self.spectrum is None or rf is None or not self.irf_source.startswith("header"):
+        rf = self.header_rf
+        if (self.irf_mode or self.spectrum is None or rf is None
+                or not self.irf_source.startswith("header")):
             return
         warn = []
         if not np.isclose(rf.energy, self.spectrum.energy):
@@ -797,6 +875,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------ fit settings
     def read_components(self):
+        if self.irf_mode:
+            lifetimes, intensities = self.read_reference()
+            return [fr.Component(t, True, None if intensities is None else i)
+                    for t, i in zip(lifetimes, intensities or [None] * len(lifetimes))]
         t = self.comp_table
         comps = []
         for r in range(t.rowCount()):
@@ -839,7 +921,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def _settings_changed(self, *_):
         if self.spectrum is not None:
             start = fr.start_channel(self.spectrum.spect, self.start_frac.value())
+            ps = self.spectrum.channel_width * 1000
+            peak = self.spectrum.peak_channel
             self.start_ch_label.setText(f"= channel {start}")
+            self.stop_label.setText(f"{(start - peak) * ps / 1000:+.2f} … "
+                                    f"{(self.stop_ch.value() - peak) * ps / 1000:+.2f} ns from the peak")
         self._keep_view = True
         self._redraw_timer.start()
 
@@ -854,127 +940,9 @@ class MainWindow(QtWidgets.QMainWindow):
         mean, _ = fr.run_captured(self.spectrum.mean, lo, hi + 1)
         self.bg_value.setValue(mean)
         if not quiet:
-            self.statusBar().showMessage(f"Background = mean of channels {lo}–{hi} = {mean:.3f}", 5000)
+            self.status(f"Background = mean of channels {lo}–{hi} = {mean:.3f}")
 
-    # ---------------------------------------------------------------- fit
-    def run_fit(self):
-        if self.worker is not None and self.worker.isRunning():
-            return
-        if self.spectrum is None:
-            self._error("Fit", "Load a spectrum first.")
-            return
-        try:
-            req = self.build_request()
-        except ValueError as e:
-            self._error("Fit settings", str(e))
-            return
-        self.fit_btn.setEnabled(False)
-        self.fit_btn.setText("Fitting…")
-        QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
-        self.statusBar().showMessage("Fitting…")
-        self.worker = FitWorker(req, self.spectrum)
-        self.worker.done.connect(self._fit_done)
-        self.worker.failed.connect(self._fit_failed)
-        self.worker.finished.connect(self._fit_finished)
-        self.worker.start()
-
-    def _fit_finished(self):
-        QtWidgets.QApplication.restoreOverrideCursor()
-        self.fit_btn.setEnabled(True)
-        self.fit_btn.setText("Run fit  (F5)")
-
-    def _fit_done(self, fit, log):
-        self._log(log)
-        self.fit, self.fit_spectrum = fit, self.worker.spectrum
-        if not self.t0_fixed.isChecked():
-            # show the fitted t0, ready to be fixed for the next fit
-            self.t0_value.blockSignals(True)
-            self.t0_value.setValue(fit.result_t0)
-            self.t0_value.blockSignals(False)
-        self._show_results()
-        self._keep_view = False
-        self.redraw()
-        msg = f"Fit done: reduced χ² = {fit.chi2:.4f}"
-        warn = []
-        if fit.chi2 >= 2:
-            warn.append("bad χ²")
-        if np.any(fit.result_intensities < 0):
-            warn.append("negative intensities")
-        self.statusBar().showMessage(msg + (" – " + ", ".join(warn) if warn else ""), 10000)
-        self.tabs.setCurrentIndex(0)
-
-    def _fit_failed(self, msg, log):
-        self._log(log)
-        self.statusBar().showMessage("Fit failed", 10000)
-        self._error("Fit failed", msg + "\n\nThe Log tab shows the library output.")
-
-    def _show_results(self):
-        fit = self.fit
-        t = self.res_table
-        if fit is None:
-            self.res_summary.setText("No fit yet.")
-            t.setRowCount(0)
-            return
-        t.setRowCount(len(fit.result_lifetimes))
-        t.setVerticalHeaderLabels([str(i + 1) for i in range(len(fit.result_lifetimes))])
-        for i, (tau, dtau, I, dI) in enumerate(zip(fit.result_lifetimes, fit.fit_err_lt,
-                                                 fit.result_intensities, fit.fit_err_int)):
-            for c, text in enumerate((fmt_pm(tau, dtau), fmt_pm(I, dI))):
-                item = QtWidgets.QTableWidgetItem(text)
-                item.setForeground(QtGui.QColor(COMPONENT_COLORS[i % len(COMPONENT_COLORS)]))
-                t.setItem(i, c, item)
-        lines = [f"<b>reduced χ² = {fit.chi2:.4f}</b> &nbsp; τ<sub>mean</sub> = "
-                 f"{fmt_pm(fit.result_mean_lifetime, fit.fit_err_mean_lifetime)} ps",
-                 f"t0 = {fmt_pm(fit.result_t0, fit.fit_err_t0)} ch &nbsp; background = "
-                 f"{fmt_pm(fit.result_bg, fit.fit_err_bg)} counts{' (fixed)' if fit.fix_bg else ''}",
-                 f"fit channels {fit.start_ch}–{fit.stop_ch}"]
-        if fit.fit_irf:
-            eff = fr.effective_fwhm(fit.result_irf_fwhms, fit.result_irf_amps, fit.result_irf_shifts)
-            lines.append(f"IRF (effective FWHM {eff:.1f} ps): " + "; ".join(
-                f"{w:.1f} ps / {a:.2f} % / {s:+.1f} ps" for w, a, s in
-                zip(fit.result_irf_fwhms, fit.result_irf_amps, fit.result_irf_shifts)))
-        if fit.chi2 >= 2 or np.any(fit.result_intensities < 0):
-            lines.append("<span style='color:#d62728'>⚠ check the fit (χ² ≥ 2 or negative intensity)</span>")
-        self.res_summary.setText("<br>".join(lines))
-
-    def use_results(self):
-        fit = self.fit
-        if fit is None:
-            return
-        try:
-            comps = self.read_components()
-        except ValueError as e:
-            self._error("Use fit results", str(e))
-            return
-        if len(comps) == len(fit.result_lifetimes):
-            # fixed lifetimes stay as they are; free rows (by start value) get the
-            # remaining fitted lifetimes (sorted), which keeps their check boxes
-            results = list(fit.result_lifetimes)
-            for c in comps:
-                if c.fix_lifetime:
-                    k = int(np.argmin([abs(r - c.lifetime) for r in results]))
-                    results.pop(k)
-            free_rows = sorted((i for i, c in enumerate(comps) if not c.fix_lifetime),
-                               key=lambda i: comps[i].lifetime)
-            for i, tau in zip(free_rows, results):
-                comps[i].lifetime = float(np.round(tau, 2))
-            self.comp_table.set_rows([[c.lifetime, c.fix_lifetime, c.intensity] for c in comps])
-        if fit.fit_irf:
-            try:
-                gauss = self.read_gaussians()
-            except ValueError:
-                gauss = []
-            if len(gauss) == len(fit.result_irf_fwhms):
-                for g, w, a, s in zip(gauss, fit.result_irf_fwhms, fit.result_irf_amps,
-                                      fit.result_irf_shifts):
-                    g.fwhm, g.weight, g.shift = (float(np.round(w, 3)), float(np.round(a, 4)),
-                                                 float(np.round(s, 3)))
-                self._set_gaussians(gauss, "fit result")
-        if not fit.fix_bg:
-            self.bg_value.setValue(fit.result_bg)
-        self.statusBar().showMessage("Fit results copied into the start values", 5000)
-
-    # ------------------------------------------- resolution function fit
+    # ------------------------------------------- reference sample (irf tab)
     def _fill_ref_combo(self, current=""):
         self.ref_combo.blockSignals(True)
         self.ref_combo.clear()
@@ -991,6 +959,7 @@ class MainWindow(QtWidgets.QMainWindow):
         lifetimes, intensities = ref
         self.ref_lifetimes.setText(", ".join(f"{t:g}" for t in lifetimes))
         self.ref_intensities.setText(", ".join(f"{i:g}" for i in intensities) if intensities else "")
+        self._settings_changed()
 
     @staticmethod
     def _parse_list(text):
@@ -1023,7 +992,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._error("Reference", str(e))
             return
         self._fill_ref_combo(name)
-        self.statusBar().showMessage(f"Reference '{name}' saved", 5000)
+        self.status(f"Reference '{name}' saved")
 
     def delete_reference(self):
         name = self.ref_combo.currentText()
@@ -1031,44 +1000,156 @@ class MainWindow(QtWidgets.QMainWindow):
             del self.references[name]
             self._fill_ref_combo()
 
-    def setup_irf_fit(self):
-        """Reference lifetimes (fixed) and IRF start values into the tables."""
-        try:
-            lifetimes, intensities = self.read_reference()
-        except ValueError as e:
-            self._error("Resolution function fit", str(e))
-            return
-        if self._sample_setup is None:
-            try:
-                comps = self.read_components()
-            except ValueError:
-                comps = list(DEFAULT_COMPONENTS)
-            self._sample_setup = ([[c.lifetime, c.fix_lifetime, c.intensity] for c in comps],
-                                  self.start_frac.value())
-        # with all intensities known only the IRF, t0 and background are fitted
-        self.comp_table.set_rows([[t, True, None if intensities is None else i]
-                                  for t, i in zip(lifetimes, intensities or [None] * len(lifetimes))])
+    def generate_start_values(self):
         free = [k for k, cb in self.irf_free.items() if cb.isChecked()]
         self._set_gaussians(fr.start_gaussians(self.irf_n.value(), self.irf_fwhm0.value(), free,
-                                               fixed_t0=self.t0_fixed.isChecked()), "IRF start values")
-        self.start_frac.setValue(self.irf_start_frac.value())
-        self.cb_irf.setChecked(True)
-        self.statusBar().showMessage("IRF fit set up: check fit range and background, then Run fit "
-                                     "and Save header", 10000)
+                                               fixed_t0=self.t0_fixed.isChecked()), "generated")
 
-    def restore_sample_setup(self):
-        if self._sample_setup is None:
+    # ---------------------------------------------------------------- fit
+    def run_fit(self):
+        if self.busy():
             return
-        rows, frac = self._sample_setup
-        self._sample_setup = None
-        self.comp_table.set_rows(rows)
-        self.start_frac.setValue(frac)
-        self.statusBar().showMessage("Sample components restored", 5000)
+        if self.spectrum is None:
+            self._error("Fit", "Load a spectrum first.")
+            return
+        try:
+            req = self.build_request()
+        except ValueError as e:
+            self._error("Fit settings", str(e))
+            return
+        if self.irf_mode and not any(g.free[k] for g in req.gaussians for k in fr.IRF_KEYS):
+            self._error("Fit", "No parameter of the resolution function is marked 'fit'.")
+            return
+        self.fit_btn.setEnabled(False)
+        self.fit_btn.setText("Fitting…")
+        QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
+        self.status("Fitting…", 0)
+        self.worker = FitWorker(req, self.spectrum)
+        self.worker.done.connect(self._fit_done)
+        self.worker.failed.connect(self._fit_failed)
+        self.worker.finished.connect(self._fit_finished)
+        self.worker.start()
 
+    def _fit_finished(self):
+        QtWidgets.QApplication.restoreOverrideCursor()
+        self.fit_btn.setEnabled(True)
+        self.fit_btn.setText("Fit resolution function  (F5)" if self.irf_mode else "Run fit  (F5)")
+
+    def _fit_done(self, fit, log):
+        self._log(log)
+        self.fit, self.fit_spectrum = fit, self.worker.spectrum
+        if not self.t0_fixed.isChecked():
+            # show the fitted t0, ready to be fixed for the next fit
+            self.t0_value.blockSignals(True)
+            self.t0_value.setValue(fit.result_t0)
+            self.t0_value.blockSignals(False)
+        self._show_results()
+        self._keep_view = False
+        self.redraw()
+        warn = []
+        if fit.chi2 >= 2:
+            warn.append("bad χ²")
+        if np.any(fit.result_intensities < 0):
+            warn.append("negative intensities")
+        self.status(f"Fit done: reduced χ² = {fit.chi2:.4f}" + (" – " + ", ".join(warn) if warn else ""), 10000)
+        self.tabs.setCurrentIndex(0)
+
+    def _fit_failed(self, msg, log):
+        self._log(log)
+        self.status("Fit failed", 10000)
+        self._error("Fit failed", msg + "\n\nThe Log tab shows the library output.")
+
+    def _show_results(self):
+        fit = self.fit
+        t = self.res_table
+        if fit is None:
+            self.res_summary.setText("No fit yet.")
+            t.setRowCount(0)
+            return
+        if self.irf_mode:
+            rows = [(f"{w:.2f}", f"{a:.3f}", f"{s:+.2f}") for w, a, s in
+                    zip(fit.result_irf_fwhms, fit.result_irf_amps, fit.result_irf_shifts)]
+            colors = [None] * len(rows)
+        else:
+            rows = [(fmt_pm(tau, dtau), fmt_pm(I, dI)) for tau, dtau, I, dI in
+                    zip(fit.result_lifetimes, fit.fit_err_lt, fit.result_intensities, fit.fit_err_int)]
+            colors = [COMPONENT_COLORS[i % len(COMPONENT_COLORS)] for i in range(len(rows))]
+        t.setRowCount(len(rows))
+        t.setVerticalHeaderLabels([str(i + 1) for i in range(len(rows))])
+        for i, cells in enumerate(rows):
+            for c, text in enumerate(cells):
+                item = QtWidgets.QTableWidgetItem(text)
+                if colors[i]:
+                    item.setForeground(QtGui.QColor(colors[i]))
+                t.setItem(i, c, item)
+        bg = f"{fmt_pm(fit.result_bg, fit.fit_err_bg)} counts{' (fixed)' if fit.fix_bg else ''}"
+        if self.irf_mode:
+            eff = fr.effective_fwhm(fit.result_irf_fwhms, fit.result_irf_amps, fit.result_irf_shifts)
+            lines = [f"<b>reduced χ² = {fit.chi2:.4f}</b> &nbsp; effective FWHM = <b>{eff:.1f} ps</b>",
+                     "reference: " + ", ".join(f"{tau:g} ps ({fmt_pm(I, dI)} %)" for tau, I, dI in
+                                               zip(fit.result_lifetimes, fit.result_intensities,
+                                                   fit.fit_err_int)),
+                     f"t0 = {fmt_pm(fit.result_t0, fit.fit_err_t0)} ch &nbsp; background = {bg}",
+                     f"fit channels {fit.start_ch}–{fit.stop_ch}"]
+        else:
+            lines = [f"<b>reduced χ² = {fit.chi2:.4f}</b> &nbsp; τ<sub>mean</sub> = "
+                     f"{fmt_pm(fit.result_mean_lifetime, fit.fit_err_mean_lifetime)} ps",
+                     f"t0 = {fmt_pm(fit.result_t0, fit.fit_err_t0)} ch &nbsp; background = {bg}",
+                     f"fit channels {fit.start_ch}–{fit.stop_ch}"]
+            if fit.fit_irf:
+                eff = fr.effective_fwhm(fit.result_irf_fwhms, fit.result_irf_amps, fit.result_irf_shifts)
+                lines.append(f"IRF (effective FWHM {eff:.1f} ps): " + "; ".join(
+                    f"{w:.1f} ps / {a:.2f} % / {s:+.1f} ps" for w, a, s in
+                    zip(fit.result_irf_fwhms, fit.result_irf_amps, fit.result_irf_shifts)))
+        if fit.chi2 >= 2 or np.any(fit.result_intensities < 0):
+            lines.append("<span style='color:#d62728'>⚠ check the fit (χ² ≥ 2 or negative intensity)</span>")
+        self.res_summary.setText("<br>".join(lines))
+
+    def use_results(self):
+        fit = self.fit
+        if fit is None:
+            return
+        if not self.irf_mode:
+            try:
+                comps = self.read_components()
+            except ValueError as e:
+                self._error("Use fit results", str(e))
+                return
+            if len(comps) == len(fit.result_lifetimes):
+                # fixed lifetimes stay as they are; free rows (by start value) get the
+                # remaining fitted lifetimes (sorted), which keeps their check boxes
+                results = list(fit.result_lifetimes)
+                for c in comps:
+                    if c.fix_lifetime:
+                        k = int(np.argmin([abs(r - c.lifetime) for r in results]))
+                        results.pop(k)
+                free_rows = sorted((i for i, c in enumerate(comps) if not c.fix_lifetime),
+                                   key=lambda i: comps[i].lifetime)
+                for i, tau in zip(free_rows, results):
+                    comps[i].lifetime = float(np.round(tau, 2))
+                self.comp_table.set_rows([[c.lifetime, c.fix_lifetime, c.intensity] for c in comps])
+        if fit.fit_irf:
+            try:
+                gauss = self.read_gaussians()
+            except ValueError:
+                gauss = []
+            if len(gauss) == len(fit.result_irf_fwhms):
+                for g, w, a, s in zip(gauss, fit.result_irf_fwhms, fit.result_irf_amps,
+                                      fit.result_irf_shifts):
+                    g.fwhm, g.weight, g.shift = (float(np.round(w, 3)), float(np.round(a, 4)),
+                                                 float(np.round(s, 3)))
+                self._set_gaussians(gauss, "fit result")
+        if not fit.fix_bg:
+            self.bg_value.setValue(fit.result_bg)
+        self.status("Fit results copied into the start values")
+
+    # ------------------------------------------------- series (irf tab)
     def run_irf_series(self):
+        if self.busy():
+            return
         if self.spectrum is None:
             self._error("Fit series", "Load one reference spectrum first and set up the fit with it\n"
-                        "(Set up IRF fit, fit range, background). The series uses these settings.")
+                        "(fit range, background, start values). The series uses these settings.")
             return
         try:
             template = self.build_request()
@@ -1077,11 +1158,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._error("Fit series", f"Check the settings: {e}")
             return
         if not any(g.free[k] for g in template.gaussians for k in fr.IRF_KEYS):
-            ok = QtWidgets.QMessageBox.question(
-                self, "Fit series", "No IRF parameter is marked 'fit', so the headers would only\n"
-                "copy the start values. Continue anyway?")
-            if ok != QtWidgets.QMessageBox.Yes:
-                return
+            self._error("Fit series", "No parameter of the resolution function is marked 'fit'.")
+            return
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
             self, "Reference spectra for the series", os.path.dirname(self.spectrum_path), SPECTRUM_FILTER)
         if not paths:
@@ -1099,7 +1177,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.series_worker = SeriesWorker(
             paths=paths, template=template, template_peak=int(self.spectrum.peak_channel),
             out_dir=out_dir, pattern=self.header_pattern.text(),
-            bg_range=(lo, hi) if hi > lo else None, chain=True)
+            bg_range=(lo, hi) if hi > lo else None, chain=self.chain_cb.isChecked())
         self.series_worker.progress.connect(
             lambda i, n, name: (self.series_dialog.setMaximum(n), self.series_dialog.setValue(i),
                                 self.series_dialog.setLabelText(f"Fitting {name}  ({i + 1} of {n})")))
@@ -1111,7 +1189,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.series_dialog.reset()
         for r in rows:
             self._log(f"=== {r['file']} ===\n" + r.get("log", ""))
-        self.settings.setValue("header_dir", out_dir)
+        if any("fit" in r for r in rows):
+            self.settings.setValue("header_dir", out_dir)
         SeriesDialog(self, rows, out_dir).exec_()
 
     # ------------------------------------------------------------- saving
@@ -1129,7 +1208,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def copy_results(self):
         if self._need_fit():
             QtWidgets.QApplication.clipboard().setText(fr.results_table(self.fit))
-            self.statusBar().showMessage("Results copied to the clipboard", 5000)
+            self.status("Results copied to the clipboard")
 
     def save_results(self):
         if not self._need_fit():
@@ -1143,13 +1222,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._error("Save results", str(e))
                 return
             self.settings.setValue("results_dir", os.path.dirname(path))
-            self.statusBar().showMessage(f"Saved {path}", 5000)
+            self.status(f"Saved {path}")
 
     def save_header(self):
         if not self._need_fit():
             return
+        pattern = self.header_pattern.text() if self.irf_mode else fr.DEFAULT_HEADER_PATTERN
         try:
-            name = fr.header_file_name(self.header_pattern.text(), self.fit_spectrum)
+            name = fr.header_file_name(pattern, self.fit_spectrum)
         except (KeyError, ValueError, IndexError):
             name = f"header_{self.fit.energy:.2f}.dat"
         start = os.path.join(str(self.settings.value("header_dir", "")) or os.path.dirname(self.spectrum_path),
@@ -1163,7 +1243,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
             # sample spectra loaded later find their header here (auto-load by energy)
             self.settings.setValue("header_dir", os.path.dirname(path))
-            self.statusBar().showMessage(f"Saved {path}", 5000)
+            self.status(f"Saved {path}" + (" – the Spectrum analysis tab finds it by energy"
+                                           if self.irf_mode else ""), 8000)
 
     def save_plot(self):
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
@@ -1171,19 +1252,20 @@ class MainWindow(QtWidgets.QMainWindow):
         if path:
             self.figure.savefig(path, dpi=200)
             self.settings.setValue("results_dir", os.path.dirname(path))
-            self.statusBar().showMessage(f"Saved {path}", 5000)
+            self.status(f"Saved {path}")
 
     # ------------------------------------------------------- plot picking
     def start_pick(self, kind):
         if self.spectrum is None:
             return
         self.pick = (kind, None)
-        self.toolbar.mode and self._toolbar_off()
+        self._toolbar_off()
         hint = {"stop": "Click in the plot to set the stop channel",
                 "excl": "Click the first channel of the exclusion range",
                 "bg": "Click the first channel of the background range"}[kind]
-        self.statusBar().showMessage(hint + " (Esc cancels)")
+        self.status(hint + " (Esc cancels)", 0)
         self.canvas.setCursor(Qt.CrossCursor)
+        self.canvas.setFocus()
 
     def _toolbar_off(self):
         # leave zoom / pan mode so the click goes to the picker
@@ -1192,20 +1274,20 @@ class MainWindow(QtWidgets.QMainWindow):
         elif self.toolbar.mode == "pan/zoom":
             self.toolbar.pan()
 
-    def keyPressEvent(self, e):
-        if e.key() == Qt.Key_Escape and self.pick:
+    def cancel_pick(self):
+        if self.pick:
             self._end_pick("Cancelled")
-        else:
-            super().keyPressEvent(e)
+            return True
+        return False
 
     def _end_pick(self, msg=""):
         self.pick = None
         self.canvas.unsetCursor()
-        self.statusBar().showMessage(msg, 4000)
+        self.status(msg, 4000)
 
     def _to_channel(self, x):
         if self.x_combo.currentIndex() == 1:
-            return x / (self.spectrum.channel_width) + self._t0()
+            return x / self.spectrum.channel_width + self._t0()
         return x
 
     def _on_plot_click(self, event):
@@ -1219,7 +1301,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._end_pick(f"Stop channel = {ch}")
         elif first is None:
             self.pick = (kind, ch)
-            self.statusBar().showMessage("Click the last channel of the range (Esc cancels)")
+            self.status("Click the last channel of the range (Esc cancels)", 0)
         else:
             a, b = sorted((first, ch))
             if kind == "bg":
@@ -1248,14 +1330,15 @@ class MainWindow(QtWidgets.QMainWindow):
     def redraw(self):
         keep = self._keep_view and self.figure.axes
         old = (self.figure.axes[0].get_xlim(), self.figure.axes[0].get_ylim()) if keep else None
-        same_x = keep and getattr(self, "_drawn_xmode", None) == self.x_combo.currentIndex()
+        same_x = keep and self._drawn_xmode == self.x_combo.currentIndex()
         self._keep_view = False
         self.figure.clear()
         spec = self.spectrum
         if spec is None:
             ax = self.figure.add_subplot(111)
-            ax.text(0.5, 0.5, "Open or drop a PLEPS spectrum (.asc)", ha="center", va="center",
-                    transform=ax.transAxes, color="grey")
+            text = ("Open or drop the spectrum of the reference sample (.asc)" if self.irf_mode
+                    else "Open or drop a PLEPS spectrum (.asc)")
+            ax.text(0.5, 0.5, text, ha="center", va="center", transform=ax.transAxes, color="grey")
             ax.set_xticks([])
             ax.set_yticks([])
             self.canvas.draw_idle()
@@ -1301,9 +1384,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
         if fit is not None:
             fch = np.arange(fit.start_ch, fit.stop_ch)
-            ax.plot(X(fch), fit.complete_fit, "-", color="black", lw=1.2,
-                    label=f"fit: χ² = {fit.chi2:.4f}, τ$_{{mean}}$ = "
+            label = f"fit: χ² = {fit.chi2:.4f}"
+            if self.irf_mode:
+                eff = fr.effective_fwhm(fit.result_irf_fwhms, fit.result_irf_amps, fit.result_irf_shifts)
+                label += f", effective FWHM = {eff:.1f} ps"
+            else:
+                label += (f", τ$_{{mean}}$ = "
                           f"{fmt_pm(fit.result_mean_lifetime, fit.fit_err_mean_lifetime)} ps")
+            ax.plot(X(fch), fit.complete_fit, "-", color="black", lw=1.2, label=label)
             if self.cb_components.isChecked():
                 for i, comp in enumerate(fit.full_model[:-2]):
                     ax.plot(X(ch), comp, "--", lw=0.9, color=COMPONENT_COLORS[i % len(COMPONENT_COLORS)],
@@ -1357,6 +1445,8 @@ class MainWindow(QtWidgets.QMainWindow):
             fwhms, amps, shifts = fit.result_irf_fwhms, fit.result_irf_amps, fit.result_irf_shifts
         else:
             g = self.read_gaussians()
+            if not g:
+                return
             fwhms = np.array([x.fwhm for x in g])
             amps = np.array([x.weight for x in g])
             shifts = np.array([x.shift for x in g])
@@ -1381,6 +1471,64 @@ class MainWindow(QtWidgets.QMainWindow):
         QtWidgets.QMessageBox.warning(self, title, msg)
 
 
+class MainWindow(QtWidgets.QMainWindow):
+    """Two tabs: lifetime analysis of sample spectra, and the resolution function
+    fit with a reference sample (creates the header files the analysis uses)."""
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        self.resize(1450, 900)
+        self.setAcceptDrops(True)
+        self.settings = QtCore.QSettings(SETTINGS_KEY, SETTINGS_KEY)
+        self.statusBar()
+        self.pages = QtWidgets.QTabWidget()
+        self.sample = FitPage(self, "sample")
+        self.irf = FitPage(self, "irf")
+        self.pages.addTab(self.sample, "Spectrum analysis")
+        self.pages.addTab(self.irf, "Resolution function")
+        self.pages.setTabToolTip(1, "Fit the resolution function to a reference sample with known\n"
+                                    "lifetimes and write header files (one energy or a series)")
+        self.pages.currentChanged.connect(self.update_title)
+        self.setCentralWidget(self.pages)
+        QtWidgets.QShortcut(QtGui.QKeySequence("F5"), self, activated=lambda: self.page().run_fit())
+        geo = self.settings.value("geometry")
+        if geo is not None:
+            self.restoreGeometry(geo)
+        self.pages.setCurrentIndex(int(self.settings.value("tab", 0)))
+
+    def page(self) -> FitPage:
+        return self.pages.currentWidget()
+
+    def update_title(self, *_):
+        p = self.page()
+        self.setWindowTitle(f"{APP_NAME} – {os.path.basename(p.spectrum_path)}" if p.spectrum_path else APP_NAME)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+        self.page().handle_drop(paths)
+
+    def keyPressEvent(self, e):
+        if not (e.key() == Qt.Key_Escape and self.page().cancel_pick()):
+            super().keyPressEvent(e)
+
+    def closeEvent(self, event):
+        self.settings.setValue("geometry", self.saveGeometry())
+        self.settings.setValue("tab", self.pages.currentIndex())
+        for p in (self.sample, self.irf):
+            p.save_settings()
+            for w in (p.worker, p.series_worker):
+                if w is not None and w.isRunning():
+                    if w is p.series_worker:
+                        w.cancel = True
+                    w.wait(60000)
+        super().closeEvent(event)
+
+
 def main():
     QtCore.QCoreApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     app = QtWidgets.QApplication(sys.argv)
@@ -1389,9 +1537,9 @@ def main():
     w.show()
     for arg in sys.argv[1:]:
         if os.path.basename(arg).lower().startswith("header"):
-            w.load_header(arg)
+            w.sample.load_header(arg)
         elif os.path.isfile(arg):
-            w.load_spectrum(arg)
+            w.sample.load_spectrum(arg)
     sys.exit(app.exec_())
 
 

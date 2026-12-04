@@ -10,8 +10,8 @@ test_fit.py      Checks the fit layer (src\fit_runner.py + pleps) without the GU
                  on a noise-free copy of the sample spectrum:
                    C:\Users\a\anaconda3\python.exe dev\test_fit.py
 
-test_gui.py      Drives the window (load, fit, plot options, bad input, IRF fit and
-                 series) and saves
+test_gui.py      Drives both tabs (analysis fit, plot options, bad input; resolution
+                 function fit and series) and saves
                  screenshots to dev\screenshots (not in git):
                    C:\Users\a\anaconda3\python.exe dev\test_gui.py
                  Without a visible window (no fonts in the screenshots):
@@ -20,10 +20,10 @@ test_gui.py      Drives the window (load, fit, plot options, bad input, IRF fit 
 sample_data\     synthetic_11.00keV.asc  synthetic PLEPS spectrum, 3 ps x 8192 ch,
                                          145 ps 85 %, 400 ps 13 %, 2000 ps 2 %,
                                          IRF 250 ps (80 %) + 420 ps (20 %, +30 ps)
-                 header11.00.dat         the matching header (true IRF)
-                 reference\             synthetic reference sample (180 ps / 380 ps,
-                                         80 / 20 %) at 2, 6 and 11 keV, IRF getting
-                                         wider with energy: test data for the
+                 header11.00.dat         the matching header (true IRF)
+                 reference\             synthetic reference sample (180 ps / 380 ps,
+                                         80 / 20 %) at 2, 6 and 11 keV, IRF getting
+                                         wider with energy: test data for the
                                          resolution function fit and series
 
 make_sample_data.py
