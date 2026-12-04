@@ -6,3 +6,4 @@ __pycache__/
 *.pyc
 # local tool settings
 .claude/settings.local.json
+dev/screenshots/

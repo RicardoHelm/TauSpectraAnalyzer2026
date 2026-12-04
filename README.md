@@ -1,16 +1,34 @@
 # Tau Spectra Analyzer
 
-Analysis software for positron lifetime spectra: a GUI (PyQt5/matplotlib) on top of the
-existing Python fitting library, built as a standalone Windows exe – same setup as the
-Spectra Viewer (Tau_Spectra_Viewer2026).
+PyQt5/matplotlib GUI for fitting positron lifetime spectra with the `pleps` library
+(M. Dickmann, version 3.1): PLEPS spectra (.asc), resolution function from a header file or
+start values (widths, weights and shifts can be fitted), lifetime components with fixed
+lifetimes or intensities, fit range with exclusion ranges, background (fixed or free) and
+time zero. Shows data, fit, components, resolution function and residuals; saves results,
+a new header file and the plot. Same setup as the Tau Spectra Viewer (Tau_Spectra_Viewer2026).
 
 ## Layout
 
-- `src/` – library and GUI source
-- `dev/` – development helpers, sample data and tests (start from source without building the exe)
-- `build_exe.ps1` – builds `dist\TauSpectraAnalyzer\` with PyInstaller (to be added with the GUI)
+- `src/pleps.py` – the fitting library (unchanged copy of `PALS_Auswertungen/pleps/pleps.py`)
+- `src/fit_runner.py` – connects GUI and library (no Qt; tested by `dev/test_fit.py`)
+- `src/tau_analyzer.py` – the GUI
+- `dev/` – start from source, sample data, tests (see `dev/README.txt`)
+- `build_exe.ps1` – builds `dist\TauSpectraAnalyzer\` with PyInstaller
+
+## On a new computer
+
+1. Install Python 3 with numpy, scipy, matplotlib and PyQt5 (Anaconda already has them).
+2. Clone the repository:
+   `git clone https://github.com/RicardoHelm/TauSpectraAnalyzer2026.git`
+3. Start from source: double-click `dev\run_dev.bat`.
+4. Build the standalone exe (optional, creates `.buildenv` on the first run):
+   `powershell -ExecutionPolicy Bypass -File build_exe.ps1`
 
 Build output (`dist`, `.build`, `.buildenv`) is not in the repository.
+
+## Updating the library
+
+Copy the new `pleps.py` into `src/`, then run `dev\test_fit.py` and `dev\test_gui.py`.
 
 ## Working on two computers
 
