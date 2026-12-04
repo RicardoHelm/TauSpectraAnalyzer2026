@@ -30,6 +30,7 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationTool
 from matplotlib.figure import Figure
 
 import fit_runner as fr
+import fitlog
 
 APP_NAME = "Tau Spectra Analyzer"
 SETTINGS_KEY = "TauSpectraAnalyzer"
@@ -84,19 +85,19 @@ class FitWorker(QtCore.QThread):
 
 
 class SeriesWorker(QtCore.QThread):
-    """Runs fit_runner.irf_series outside the GUI thread."""
+    """Runs a series function of fit_runner (irf_series, sample_series) outside the GUI thread."""
     progress = QtCore.pyqtSignal(int, int, str)
     done = QtCore.pyqtSignal(object)
 
-    def __init__(self, **kwargs):
+    def __init__(self, func, **kwargs):
         super().__init__()
+        self.func = func
         self.kwargs = kwargs
         self.cancel = False
 
     def run(self):
         try:
-            rows = fr.irf_series(progress=self.progress.emit, cancelled=lambda: self.cancel,
-                                 **self.kwargs)
+            rows = self.func(progress=self.progress.emit, cancelled=lambda: self.cancel, **self.kwargs)
         except Exception as e:      # report instead of losing the thread
             rows = [{"file": "-", "path": "", "energy": np.nan, "error": f"{type(e).__name__}: {e}",
                      "log": ""}]
@@ -104,18 +105,25 @@ class SeriesWorker(QtCore.QThread):
 
 
 class SeriesDialog(QtWidgets.QDialog):
-    """Results of a resolution function series: table and effective FWHM vs energy."""
+    """Results of a series: table, and values versus energy.
+    mode "irf": resolution function series (widths), "sample": lifetime series."""
 
-    def __init__(self, parent, rows, out_dir):
+    def __init__(self, parent, rows, out_dir, mode="irf"):
         super().__init__(parent)
-        self.setWindowTitle("Resolution function series")
-        self.resize(1000, 650)
+        irf = mode == "irf"
+        self.setWindowTitle("Resolution function series" if irf else "Spectrum series")
+        self.resize(1100, 700)
         self.rows = rows
+        table_text = fr.series_table(rows) if irf else fr.sample_series_table(rows)
         lay = QtWidgets.QVBoxLayout(self)
         ok = [r for r in rows if "fit" in r]
-        lay.addWidget(QtWidgets.QLabel(
-            f"{len(ok)} of {len(rows)} reference spectra fitted, header files written to <b>{out_dir}</b>"))
-        text = fr.series_table(rows).split("\n")
+        if irf:
+            info = f"{len(ok)} of {len(rows)} reference spectra fitted, header files written to <b>{out_dir}</b>"
+        else:
+            info = (f"{len(ok)} of {len(rows)} spectra fitted with headers from <b>{out_dir}</b>; "
+                    "each spectrum's fit log has the entry")
+        lay.addWidget(QtWidgets.QLabel(info))
+        text = table_text.split("\n")
         head, body = text[0].split("\t"), [line.split("\t") for line in text[1:]]
         t = QtWidgets.QTableWidget(len(body), len(head))
         t.setHorizontalHeaderLabels(head)
@@ -130,7 +138,33 @@ class SeriesDialog(QtWidgets.QDialog):
         t.resizeColumnsToContents()
         split = QtWidgets.QSplitter(Qt.Vertical)
         split.addWidget(t)
-        if ok:
+        if ok and not irf:
+            fig = Figure(figsize=(6, 3), layout="constrained")
+            canvas = FigureCanvasQTAgg(fig)
+            ax1, ax2 = fig.add_subplot(121), fig.add_subplot(122)
+            n = max(len(r["fit"].result_lifetimes) for r in ok)
+            for j in range(n):
+                sel = [r for r in ok if len(r["fit"].result_lifetimes) > j]
+                e = [r["energy"] for r in sel]
+                color = COMPONENT_COLORS[j % len(COMPONENT_COLORS)]
+                ax1.errorbar(e, [r["fit"].result_lifetimes[j] for r in sel],
+                             [r["fit"].fit_err_lt[j] for r in sel], fmt="o-", ms=4, color=color,
+                             label=f"τ{j + 1}")
+                ax2.errorbar(e, [r["fit"].result_intensities[j] for r in sel],
+                             [r["fit"].fit_err_int[j] for r in sel], fmt="o-", ms=4, color=color,
+                             label=f"I{j + 1}")
+            ax1.errorbar([r["energy"] for r in ok], [r["fit"].result_mean_lifetime for r in ok],
+                         [r["fit"].fit_err_mean_lifetime for r in ok], fmt="s--", ms=4, color="black",
+                         label="τ mean")
+            ax1.set_yscale("log")
+            ax1.set_ylabel("lifetime (ps)")
+            ax2.set_ylabel("intensity (%)")
+            for ax in (ax1, ax2):
+                ax.set_xlabel("energy (keV)")
+                ax.grid(alpha=0.3)
+                ax.legend(fontsize=8)
+            split.addWidget(canvas)
+        elif ok:
             fig = Figure(figsize=(6, 3), layout="constrained")
             canvas = FigureCanvasQTAgg(fig)
             ax = fig.add_subplot(111)
@@ -149,16 +183,28 @@ class SeriesDialog(QtWidgets.QDialog):
         lay.addWidget(split, 1)
         row = QtWidgets.QHBoxLayout()
         b = QtWidgets.QPushButton("Copy table")
-        b.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(fr.series_table(rows)))
+        b.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(table_text))
         row.addWidget(b)
-        b = QtWidgets.QPushButton("Open header folder")
-        b.clicked.connect(lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(out_dir)))
+        b = QtWidgets.QPushButton("Save table…")
+        b.clicked.connect(lambda: self._save(table_text, rows))
         row.addWidget(b)
+        if irf:
+            b = QtWidgets.QPushButton("Open header folder")
+            b.clicked.connect(lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(out_dir)))
+            row.addWidget(b)
         row.addStretch(1)
         b = QtWidgets.QPushButton("Close")
         b.clicked.connect(self.accept)
         row.addWidget(b)
         lay.addLayout(row)
+
+    def _save(self, text, rows):
+        folder = next((os.path.dirname(r["path"]) for r in rows if r.get("path")), "")
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save table", os.path.join(folder, "series_results.txt"), "Text (*.txt)")
+        if path:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text + "\n")
 
 
 class CheckCell(QtWidgets.QWidget):
@@ -286,6 +332,7 @@ class FitPage(QtWidgets.QWidget):
         self.fit_spectrum = None      # spectrum object the fit belongs to
         self.worker = None
         self.series_worker = None
+        self._run_log = None          # (spectrum path, spectrum, settings) of the running fit
         self.pick = None              # (kind, first channel or None) while picking in the plot
         self._keep_view = False       # keep zoom on the next redraw
         self._drawn_xmode = None
@@ -348,15 +395,38 @@ class FitPage(QtWidgets.QWidget):
         fl.addWidget(self._pick_button("stop", "Click in the plot to set the stop channel"), 1, 2)
         self.stop_label = QtWidgets.QLabel()
         fl.addWidget(self.stop_label, 2, 1, 1, 2)
-        self.excl_edit = QtWidgets.QLineEdit()
-        self.excl_edit.setPlaceholderText("e.g. 3000-3100, 5200-5300")
-        self.excl_edit.setToolTip("Channel ranges left out of the fit")
-        fl.addWidget(QtWidgets.QLabel("Exclude channels:"), 3, 0)
-        fl.addWidget(self.excl_edit, 3, 1)
-        fl.addWidget(self._pick_button("excl", "Click twice in the plot to add an exclusion range"), 3, 2)
         for w in (self.start_frac, self.stop_ch):
             w.valueChanged.connect(self._settings_changed)
-        self.excl_edit.editingFinished.connect(self._settings_changed)
+        pv.addWidget(box)
+
+        # ---- cut-out ranges
+        box = QtWidgets.QGroupBox("Cut out of the fit (e.g. backscatter peaks)")
+        bl = QtWidgets.QVBoxLayout(box)
+        self.cut_table = NumTable([
+            ("from (ch)", "num", "First channel left out of the fit"),
+            ("to (ch)", "num", "Last channel left out of the fit"),
+        ])
+        self.cut_table.setToolTip("These channels are not fitted (data and residuals shown grey).\n"
+                                  "Overlapping ranges are merged, parts outside the fit range ignored.")
+        self.cut_table.changed.connect(self._settings_changed)
+        bl.addWidget(self.cut_table)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self._pick_button("excl", "Click on both ends of a peak in the plot to cut it out"))
+        b = QtWidgets.QToolButton(text="+")
+        b.setToolTip("Add a range to type in")
+        b.clicked.connect(lambda: self.cut_table.add_row([None, None]))
+        row.addWidget(b)
+        b = QtWidgets.QToolButton(text="−")
+        b.setToolTip("Remove the selected range")
+        b.clicked.connect(self.cut_table.remove_selected)
+        row.addWidget(b)
+        b = QtWidgets.QPushButton("Clear")
+        b.clicked.connect(lambda: self.cut_table.set_rows([]))
+        row.addWidget(b)
+        row.addStretch(1)
+        self.cut_label = QtWidgets.QLabel()
+        row.addWidget(self.cut_label)
+        bl.addLayout(row)
         pv.addWidget(box)
 
         # ---- background and t0
@@ -405,6 +475,8 @@ class FitPage(QtWidgets.QWidget):
 
         if self.irf_mode:
             self._build_series_box(pv)
+        else:
+            self._build_sample_series_box(pv)
         pv.addStretch(1)
 
         scroll = QtWidgets.QScrollArea()
@@ -484,10 +556,30 @@ class FitPage(QtWidgets.QWidget):
             row.addWidget(b)
         rl.addLayout(row)
         tabs.addTab(res_w, "Results")
+        mono = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont)
+        log_w = QtWidgets.QWidget()
+        ll = QtWidgets.QVBoxLayout(log_w)
+        ll.setContentsMargins(4, 4, 4, 4)
+        row = QtWidgets.QHBoxLayout()
+        self.fitlog_label = QtWidgets.QLabel("No spectrum loaded.")
+        self.fitlog_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        row.addWidget(self.fitlog_label, 1)
+        b = QtWidgets.QPushButton("Open in editor")
+        b.clicked.connect(self.open_fitlog)
+        row.addWidget(b)
+        ll.addLayout(row)
+        self.fitlog_view = QtWidgets.QPlainTextEdit()
+        self.fitlog_view.setReadOnly(True)
+        self.fitlog_view.setFont(mono)
+        self.fitlog_view.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
+        ll.addWidget(self.fitlog_view)
+        tabs.addTab(log_w, "Fit log")
+        tabs.setTabToolTip(1, "Start parameters and results of every fit of this spectrum,\n"
+                              "saved next to the spectrum as <name>_fitlog.txt")
         self.log = QtWidgets.QPlainTextEdit()
         self.log.setReadOnly(True)
-        self.log.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont))
-        tabs.addTab(self.log, "Log")
+        self.log.setFont(mono)
+        tabs.addTab(self.log, "Library output")
         self.tabs = tabs
 
         self.right_split = QtWidgets.QSplitter(Qt.Vertical)
@@ -655,6 +747,34 @@ class FitPage(QtWidgets.QWidget):
         gl.addWidget(b, 2, 0, 1, 2)
         pv.addWidget(box)
 
+    def _build_sample_series_box(self, pv):
+        box = QtWidgets.QGroupBox("Series (same fit settings for many spectra)")
+        gl = QtWidgets.QGridLayout(box)
+        self.series_header_dir = QtWidgets.QLineEdit()
+        self.series_header_dir.setPlaceholderText("folder with header files for all energies")
+        self.series_header_dir.setToolTip("Each spectrum of the series gets the header file of its energy\n"
+                                          "from this folder (header_4.00.dat, header4.00.dat, …)")
+        gl.addWidget(QtWidgets.QLabel("Header folder:"), 0, 0)
+        gl.addWidget(self.series_header_dir, 0, 1)
+        b = QtWidgets.QToolButton(text="…")
+        b.setToolTip("Choose the header folder")
+        b.clicked.connect(self._choose_series_header_dir)
+        gl.addWidget(b, 0, 2)
+        b = QtWidgets.QPushButton("Fit series…")
+        b.setToolTip("Fit several spectra with the settings of this tab (lifetime start values,\n"
+                     "fit range, cut-outs, background). Stop channel and cut-outs keep their\n"
+                     "distance to the peak, the background is the mean of the background range.\n"
+                     "Every spectrum gets an entry in its fit log.")
+        b.clicked.connect(self.run_sample_series)
+        gl.addWidget(b, 1, 0, 1, 3)
+        pv.addWidget(box)
+
+    def _choose_series_header_dir(self):
+        d = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Header folder", self.series_header_dir.text() or str(self.settings.value("header_dir", "")))
+        if d:
+            self.series_header_dir.setText(d)
+
     def _pick_button(self, kind, tip):
         b = QtWidgets.QToolButton(text="⌖ pick")
         b.setToolTip(tip + " (Esc cancels)")
@@ -688,6 +808,8 @@ class FitPage(QtWidgets.QWidget):
             self.generate_start_values()
         else:
             self.auto_header_cb.setChecked(str(self.value("auto_header", "true")).lower() == "true")
+            self.series_header_dir.setText(str(self.value("series_header_dir", "")
+                                               or self.settings.value("header_dir", "")))
             comps = self.value("components", "")
             try:
                 rows = [[float(t), f == "1", None if i == "" else float(i)]
@@ -715,6 +837,7 @@ class FitPage(QtWidgets.QWidget):
                 s.setValue(self.key(f"irf_free_{k}"), cb.isChecked())
         else:
             s.setValue(self.key("auto_header"), self.auto_header_cb.isChecked())
+            s.setValue(self.key("series_header_dir"), self.series_header_dir.text())
             try:
                 s.setValue(self.key("components"), ";".join(
                     f"{c.lifetime}|{int(c.fix_lifetime)}|{'' if c.intensity is None else c.intensity}"
@@ -793,11 +916,12 @@ class FitPage(QtWidgets.QWidget):
             header = fr.find_header(folders, spec.energy)
             if header and os.path.abspath(header) != os.path.abspath(self.header_path or ""):
                 self.load_header(header)
+        note = self._open_fitlog()
         self._on_irf_edited(edited=False)     # refreshes the header / spectrum mismatch warning
         self._settings_changed()
         self._keep_view = False
         self.redraw()
-        self.status(f"Loaded {path}")
+        self.status(f"Loaded {path}" + (f" – {note}" if note else ""), 8000)
 
     def load_header(self, path):
         try:
@@ -837,7 +961,7 @@ class FitPage(QtWidgets.QWidget):
         self._on_irf_edited(edited=False)
 
     def _on_irf_edited(self, edited=True):
-        if edited and self.irf_source in ("header", "fit result", "generated"):
+        if edited and self.irf_source in ("header", "fit result", "generated", "fit log"):
             self.irf_source += " (edited)"
         try:
             total = sum(self.irf_table.value(r, 2) or 0 for r in range(self.irf_table.rowCount()))
@@ -846,7 +970,9 @@ class FitPage(QtWidgets.QWidget):
         except ValueError:
             self.irf_sum.setText("⚠ invalid number")
         src = self.irf_source
-        if src.startswith("header"):
+        if src.startswith("fit log"):
+            text = "From the fit log (last fit)" + (" (edited)" if src.endswith("(edited)") else "")
+        elif src.startswith("header"):
             text = f"From {os.path.basename(self.header_path)}" + (" (edited)" if src.endswith("(edited)") else "")
         elif src.startswith("fit result"):
             text = "From the last fit" + (" (edited)" if src.endswith("(edited)") else "")
@@ -901,14 +1027,22 @@ class FitPage(QtWidgets.QWidget):
 
     def read_exclusions(self):
         out = []
-        text = self.excl_edit.text().strip()
-        for part in filter(None, (p.strip() for p in text.replace(";", ",").split(","))):
+        t = self.cut_table
+        for r in range(t.rowCount()):
             try:
-                a, b = (int(round(float(x))) for x in part.split("-"))
+                a, b = t.value(r, 0), t.value(r, 1)
             except ValueError:
-                raise ValueError(f"Exclusion range '{part}': write first-last, e.g. 3000-3100.")
+                raise ValueError(f"Cut-out range {r + 1}: enter channel numbers.")
+            if a is None and b is None:
+                continue
+            if a is None or b is None:
+                raise ValueError(f"Cut-out range {r + 1}: enter the first and the last channel.")
+            a, b = int(round(a)), int(round(b))
             out.append((min(a, b), max(a, b)))
         return out
+
+    def set_exclusions(self, ranges):
+        self.cut_table.set_rows([[a, b] for a, b in ranges])
 
     def build_request(self):
         return fr.FitRequest(
@@ -926,6 +1060,13 @@ class FitPage(QtWidgets.QWidget):
             self.start_ch_label.setText(f"= channel {start}")
             self.stop_label.setText(f"{(start - peak) * ps / 1000:+.2f} … "
                                     f"{(self.stop_ch.value() - peak) * ps / 1000:+.2f} ns from the peak")
+            try:
+                cuts, notes = fr.cut_ranges(self.read_exclusions(), start, int(self.stop_ch.value()))
+                n_cut = sum(b - a + 1 for a, b in cuts)
+                self.cut_label.setText(f"{n_cut} channels cut" if cuts else "")
+                self.cut_label.setToolTip("\n".join(notes))
+            except ValueError:
+                self.cut_label.setText("⚠ check the ranges")
         self._keep_view = True
         self._redraw_timer.start()
 
@@ -1024,6 +1165,10 @@ class FitPage(QtWidgets.QWidget):
         self.fit_btn.setText("Fitting…")
         QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
         self.status("Fitting…", 0)
+        try:
+            self._run_log = (self.spectrum_path, self.spectrum, self.settings_dict(req))
+        except ValueError:
+            self._run_log = None
         self.worker = FitWorker(req, self.spectrum)
         self.worker.done.connect(self._fit_done)
         self.worker.failed.connect(self._fit_failed)
@@ -1037,6 +1182,8 @@ class FitPage(QtWidgets.QWidget):
 
     def _fit_done(self, fit, log):
         self._log(log)
+        if self._run_log:
+            self._write_log(*self._run_log, fit=fit)
         self.fit, self.fit_spectrum = fit, self.worker.spectrum
         if not self.t0_fixed.isChecked():
             # show the fitted t0, ready to be fixed for the next fit
@@ -1056,6 +1203,8 @@ class FitPage(QtWidgets.QWidget):
 
     def _fit_failed(self, msg, log):
         self._log(log)
+        if self._run_log:
+            self._write_log(*self._run_log, error=msg)
         self.status("Fit failed", 10000)
         self._error("Fit failed", msg + "\n\nThe Log tab shows the library output.")
 
@@ -1169,29 +1318,150 @@ class FitPage(QtWidgets.QWidget):
             str(self.settings.value("header_dir", "")) or os.path.dirname(self.spectrum_path))
         if not out_dir:
             return
+        self._start_series(fr.irf_series, paths, out_dir, out_dir=out_dir, pattern=self.header_pattern.text(),
+                           template=template, chain=self.chain_cb.isChecked())
+
+    def run_sample_series(self):
+        if self.busy():
+            return
+        if self.spectrum is None:
+            self._error("Fit series", "Load one spectrum of the series first and set up the fit with it\n"
+                        "(start values, fit range, cut-outs, background). The series uses these settings.")
+            return
+        folder = self.series_header_dir.text().strip()
+        if not os.path.isdir(folder):
+            self._error("Fit series", "Choose the folder with the header files (one per energy).")
+            return
+        try:
+            template = self.build_request()
+        except ValueError as e:
+            self._error("Fit series", f"Check the settings: {e}")
+            return
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, "Spectra of the series", os.path.dirname(self.spectrum_path), SPECTRUM_FILTER)
+        if paths:
+            self._start_series(fr.sample_series, paths, folder, header_folder=folder, template=template)
+
+    def _start_series(self, func, paths, result_dir, **kwargs):
         lo, hi = int(self.bg_lo.value()), int(self.bg_hi.value())
         self.series_dialog = QtWidgets.QProgressDialog("Fitting…", "Cancel", 0, len(paths), self)
-        self.series_dialog.setWindowTitle("Resolution function series")
+        self.series_dialog.setWindowTitle("Resolution function series" if self.irf_mode else "Spectrum series")
         self.series_dialog.setWindowModality(Qt.WindowModal)
         self.series_dialog.setMinimumDuration(0)
-        self.series_worker = SeriesWorker(
-            paths=paths, template=template, template_peak=int(self.spectrum.peak_channel),
-            out_dir=out_dir, pattern=self.header_pattern.text(),
-            bg_range=(lo, hi) if hi > lo else None, chain=self.chain_cb.isChecked())
+        self.series_worker = SeriesWorker(func, paths=paths, template_peak=int(self.spectrum.peak_channel),
+                                          bg_range=(lo, hi) if hi > lo else None, **kwargs)
         self.series_worker.progress.connect(
             lambda i, n, name: (self.series_dialog.setMaximum(n), self.series_dialog.setValue(i),
                                 self.series_dialog.setLabelText(f"Fitting {name}  ({i + 1} of {n})")))
         self.series_dialog.canceled.connect(lambda: setattr(self.series_worker, "cancel", True))
-        self.series_worker.done.connect(lambda rows: self._series_done(rows, out_dir))
+        self.series_worker.done.connect(lambda rows: self._series_done(rows, result_dir))
         self.series_worker.start()
 
     def _series_done(self, rows, out_dir):
         self.series_dialog.reset()
+        mode = "irf" if self.irf_mode else "sample"
+        try:
+            ref = self.reference_dict() if self.irf_mode else None
+        except ValueError:
+            ref = None
         for r in rows:
             self._log(f"=== {r['file']} ===\n" + r.get("log", ""))
-        if any("fit" in r for r in rows):
+            if "request" not in r:
+                continue
+            header = "" if self.irf_mode else r.get("header", "")
+            d = fitlog.settings_dict(mode, r["request"], header, r.get("bg_range"), ref)
+            note = "series" + (f", header written: {os.path.basename(r['header'])}"
+                               if self.irf_mode and "fit" in r else "")
+            self._write_log(r["path"], r["spectrum"], d, fit=r.get("fit"), error=r.get("error", ""),
+                            note=note, ensure=True)
+        if self.irf_mode and any("fit" in r for r in rows):
             self.settings.setValue("header_dir", out_dir)
-        SeriesDialog(self, rows, out_dir).exec_()
+        SeriesDialog(self, rows, out_dir, mode).exec_()
+
+    # ------------------------------------------------------------ fit log
+    def reference_dict(self):
+        lifetimes, intensities = self.read_reference()
+        return {"name": self.ref_combo.currentText(), "lifetimes": lifetimes, "intensities": intensities}
+
+    def settings_dict(self, req):
+        lo, hi = int(self.bg_lo.value()), int(self.bg_hi.value())
+        header = self.header_path if self.irf_source.startswith("header") else ""
+        return fitlog.settings_dict("irf" if self.irf_mode else "sample", req, header,
+                                    (lo, hi) if hi > lo else None,
+                                    self.reference_dict() if self.irf_mode else None)
+
+    def _open_fitlog(self):
+        """Create or read the fit log of the loaded spectrum; load its last settings.
+        Returns a short note for the status bar."""
+        path = fitlog.log_path(self.spectrum_path)
+        self.fitlog_label.setText(path)
+        try:
+            text, created = fitlog.ensure_log(self.spectrum_path, self.spectrum, APP_NAME)
+        except OSError as e:
+            self.fitlog_view.setPlainText(f"The fit log cannot be written here:\n{e}")
+            return "fit log cannot be written"
+        self._show_fitlog(text)
+        if created:
+            return "new fit log created"
+        last = fitlog.last_settings(self.spectrum_path, "irf" if self.irf_mode else "sample")
+        if last is None:
+            return "fit log loaded (no earlier fit of this kind)"
+        try:
+            self.apply_settings(last)
+        except (KeyError, TypeError, ValueError) as e:
+            return f"last settings in the fit log could not be used ({e})"
+        return "last fit settings loaded from the fit log"
+
+    def _show_fitlog(self, text):
+        self.fitlog_view.setPlainText(text)
+        self.fitlog_view.moveCursor(QtGui.QTextCursor.End)
+
+    def _write_log(self, path, spectrum, settings, fit=None, error="", note="", ensure=False):
+        try:
+            if ensure:
+                fitlog.ensure_log(path, spectrum, APP_NAME)
+            fitlog.append_entry(path, spectrum, settings, fit=fit, error=error, note=note)
+        except OSError as e:
+            self.status(f"⚠ Fit log not written: {e}", 10000)
+            return
+        if os.path.abspath(path) == os.path.abspath(self.spectrum_path or ""):
+            self._show_fitlog(fitlog.read_log(path))
+
+    def apply_settings(self, d):
+        """Put settings from the fit log into the widgets."""
+        req = fitlog.request_from_settings(d)
+        if self.irf_mode:
+            ref = d.get("reference") or {}
+            if ref.get("name"):
+                self.ref_combo.setEditText(ref["name"])
+            lifetimes = ref.get("lifetimes") or [c.lifetime for c in req.components]
+            intensities = ref.get("intensities")
+            self.ref_lifetimes.setText(", ".join(f"{t:g}" for t in lifetimes))
+            self.ref_intensities.setText(", ".join(f"{i:g}" for i in intensities) if intensities else "")
+        else:
+            self.comp_table.set_rows([[c.lifetime, c.fix_lifetime, c.intensity] for c in req.components])
+        header = d.get("header") or ""
+        if header and os.path.exists(header):
+            if os.path.abspath(header) != os.path.abspath(self.header_path or ""):
+                self.load_header(header)
+            self._set_gaussians(req.gaussians, "header")
+        else:
+            self._set_gaussians(req.gaussians, "fit log")
+        self.start_frac.setValue(req.start_fraction)
+        self.stop_ch.setValue(req.stop_channel)
+        self.set_exclusions(req.exclusions)
+        if d.get("bg_range"):
+            self.bg_lo.setValue(d["bg_range"][0])
+            self.bg_hi.setValue(d["bg_range"][1])
+        self.bg_value.setValue(req.background)
+        self.bg_fixed.setChecked(req.fix_background)
+        self.t0_fixed.setChecked(req.fixed_t0 is not None)
+        if req.fixed_t0 is not None:
+            self.t0_value.setValue(req.fixed_t0)
+
+    def open_fitlog(self):
+        if self.spectrum_path:
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(fitlog.log_path(self.spectrum_path)))
 
     # ------------------------------------------------------------- saving
     def _need_fit(self):
@@ -1310,10 +1580,8 @@ class FitPage(QtWidgets.QWidget):
                 self.apply_bg_range()
                 self._end_pick(f"Background range {a}–{b}, mean = {self.bg_value.value():.3f}")
             else:
-                text = self.excl_edit.text().strip()
-                self.excl_edit.setText((text + ", " if text else "") + f"{a}-{b}")
-                self._settings_changed()
-                self._end_pick(f"Excluded channels {a}–{b}")
+                self.cut_table.add_row([a, b])
+                self._end_pick(f"Cut out channels {a}–{b}")
 
     # --------------------------------------------------------------- plot
     def _t0(self):
@@ -1375,7 +1643,9 @@ class FitPage(QtWidgets.QWidget):
         for xx in (start, stop):
             ax.axvline(X(xx), color="#2ca02c", lw=0.8, ls="--")
         for i, (a, b) in enumerate(excl):
-            ax.axvspan(X(a), X(b), color="#d62728", alpha=0.15, lw=0, label="excluded" if i == 0 else None)
+            ax.axvspan(X(a), X(b), color="#d62728", alpha=0.12, lw=0, label="cut out" if i == 0 else None)
+            sel = slice(max(0, a), min(n, b + 1))
+            ax.plot(X(ch[sel]), y[sel], ".", ms=2, color="#9a9a9a")
         lo, hi = self.bg_lo.value(), self.bg_hi.value()
         if hi > lo:
             ax.axvspan(X(lo), X(hi), color="grey", alpha=0.10, lw=0, label="background range")

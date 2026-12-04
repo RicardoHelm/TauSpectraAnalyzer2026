@@ -7,3 +7,5 @@ __pycache__/
 # local tool settings
 .claude/settings.local.json
 dev/screenshots/
+# fit logs written when the sample data is opened with run_dev.bat
+dev/sample_data/**/*_fitlog.txt

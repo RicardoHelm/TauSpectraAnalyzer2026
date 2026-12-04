@@ -13,10 +13,21 @@ or as a series over several reference spectra (e.g. all energies of a beam time)
 per energy and a table/plot of the widths versus energy. Sample spectra loaded afterwards pick
 up their header by energy.
 
+Cut-out ranges: channel ranges (e.g. backscatter peaks) can be left out of the fit, typed in or
+picked in the plot; overlapping ranges are merged.
+
+Series: many spectra fitted with the same settings; each spectrum gets the header of its energy
+from a header folder. Results as table and plots versus energy.
+
+Fit log: next to each spectrum, `<name>_fitlog.txt` is created when the spectrum is loaded for the
+first time. Every fit (single, series, failed) appends its start parameters and results. When a
+spectrum with a fit log is loaded again, the last fit settings are loaded from it.
+
 ## Layout
 
 - `src/pleps.py` – the fitting library (unchanged copy of `PALS_Auswertungen/pleps/pleps.py`)
-- `src/fit_runner.py` – connects GUI and library (no Qt; tested by `dev/test_fit.py`)
+- `src/fit_runner.py` – connects GUI and library, series (no Qt; tested by `dev/test_fit.py`)
+- `src/fitlog.py` – fit log next to each spectrum (write, read, last settings)
 - `src/tau_analyzer.py` – the GUI
 - `dev/` – start from source, sample data, tests (see `dev/README.txt`)
 - `build_exe.ps1` – builds `dist\TauSpectraAnalyzer\` with PyInstaller

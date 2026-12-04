@@ -120,6 +120,32 @@ class FitRequest:
     fixed_t0: float | None = None
 
 
+def cut_ranges(exclusions, start, stop):
+    """Cut-out ranges (first, last channel, both included) prepared for pleps:
+    sorted, overlapping or touching ranges merged, clipped to the fit range
+    start+1 ... stop-1, ranges outside the fit range dropped.
+    Returns (ranges, notes) with a note for every change."""
+    notes = []
+    merged = []
+    for a, b in sorted((int(min(a, b)), int(max(a, b))) for a, b in exclusions):
+        # pleps needs a kept channel between two ranges (and before the first one)
+        if merged and a <= merged[-1][1] + 1:
+            notes.append(f"{a}-{b} merged with {merged[-1][0]}-{merged[-1][1]}")
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    out = []
+    for a, b in merged:
+        a2, b2 = max(a, start + 1), min(b, stop - 1)
+        if a2 > b2:
+            notes.append(f"{a}-{b} lies outside the fit range ({start}-{stop}), ignored")
+            continue
+        if (a2, b2) != (a, b):
+            notes.append(f"{a}-{b} clipped to the fit range: {a2}-{b2}")
+        out.append((a2, b2))
+    return out, notes
+
+
 def build_settings(req: FitRequest, spectrum):
     """Returns (pleps.fit_settings, pleps.resfunction, component order).
 
@@ -143,12 +169,9 @@ def build_settings(req: FitRequest, spectrum):
     fixed_int = {k + 1: req.components[i].intensity for k, i in enumerate(order)
                  if req.components[i].intensity is not None}
 
-    exrange = []
-    for a, b in sorted(req.exclusions):
-        if not start < a < b <= req.stop_channel:
-            raise PlepsError(f"Exclusion range {a}-{b} must lie inside the fit range "
-                             f"({start + 1}-{req.stop_channel}).")
-        exrange += [int(a), int(b)]
+    ranges, _ = cut_ranges(req.exclusions, start, req.stop_channel)
+    # pleps removes the channels from the first up to (not including) the second value
+    exrange = [int(v) for a, b in ranges for v in (a, b + 1)]
 
     if not req.gaussians:
         raise PlepsError("The resolution function needs at least one Gaussian.")
@@ -176,7 +199,16 @@ def build_settings(req: FitRequest, spectrum):
 def run_fit(req: FitRequest, spectrum):
     """Run pleps.fit. Returns (fit, console output)."""
     settings, resfunc, _ = build_settings(req, spectrum)
-    return run_captured(pleps.fit, settings, spectrum, resfunc)
+    fit, log = run_captured(pleps.fit, settings, spectrum, resfunc)
+    # pleps skips a cut-out range it cannot apply with only a console note: check
+    start = start_channel(spectrum.spect, req.start_fraction)
+    ranges, notes = cut_ranges(req.exclusions, start, req.stop_channel)
+    for a, b in ranges:
+        if np.any((fit.channels >= a) & (fit.channels <= b)):
+            raise PlepsError(f"The cut-out range {a}-{b} was not applied by pleps.", log)
+    if notes:
+        log += "Cut-out ranges: " + "; ".join(notes) + "\n"
+    return fit, log
 
 
 def results_table(fit):
@@ -289,10 +321,11 @@ def irf_series(paths, template: FitRequest, template_peak: int, out_dir: str,
             break
         if progress:
             progress(i, len(loaded), os.path.basename(p))
-        row = {"file": os.path.basename(p), "path": p, "energy": energy}
+        row = {"file": os.path.basename(p), "path": p, "energy": energy, "spectrum": spec}
         try:
             req = shifted_request(template, template_peak, spec, bg_range)
             req.gaussians = [IrfGaussian(g.fwhm, g.weight, g.shift, dict(g.free)) for g in start]
+            row.update(request=req, bg_range=_shift_range(bg_range, 0))
             fit, log = run_fit(req, spec)
             header = os.path.join(out_dir, header_file_name(pattern, spec))
             _, hlog = run_captured(fit.save_header, header)
@@ -328,4 +361,80 @@ def series_table(rows):
         else:
             cells = [r["file"], f"{r['energy']:g}"] + [""] * (3 + 3 * n) + ["ERROR: " + r["error"]]
         lines.append("\t".join(cells))
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Series of sample spectra with the same fit settings, headers by energy
+
+def _shift_range(r, d):
+    return None if r is None else (int(r[0]) + d, int(r[1]) + d)
+
+
+def sample_series(paths, template: FitRequest, template_peak: int, header_folder: str,
+                  bg_range=None, progress=None, cancelled=lambda: False):
+    """Lifetime fit of several spectra with the same settings. Each spectrum gets the
+    header of its energy from header_folder; the 'fit' marks of the IRF table are
+    kept when the header has as many Gaussians. Stop channel and cut-out ranges keep
+    their distance to the peak; the background is the mean of bg_range if given.
+    Returns a list of dicts (one per file) with the results or the error."""
+    loaded, rows = [], []
+    for p in paths:
+        try:
+            spec, _ = load_spectrum(p)
+            loaded.append((spec.energy, p, spec))
+        except PlepsError as e:
+            rows.append({"file": os.path.basename(p), "path": p, "energy": np.nan, "error": str(e),
+                         "log": e.log})
+    loaded.sort(key=lambda x: x[0])
+    for i, (energy, p, spec) in enumerate(loaded):
+        if cancelled():
+            break
+        if progress:
+            progress(i, len(loaded), os.path.basename(p))
+        row = {"file": os.path.basename(p), "path": p, "energy": energy, "spectrum": spec}
+        try:
+            header = find_header([header_folder], energy)
+            if header is None:
+                raise PlepsError(f"No header for {energy:g} keV in {header_folder}")
+            rf, hlog = load_header(header)
+            req = shifted_request(template, template_peak, spec, bg_range)
+            same = len(rf.fwhms) == len(template.gaussians)
+            req.gaussians = [IrfGaussian(w, a, s, dict(template.gaussians[j].free) if same else None)
+                             for j, (w, a, s) in enumerate(zip(rf.fwhms, rf.amps, rf.shifts))]
+            for g in req.gaussians:
+                if g.free is None:
+                    g.free = {k: False for k in IRF_KEYS}
+            row.update(header=header, request=req, bg_range=bg_range)
+            fit, log = run_fit(req, spec)
+            row.update(fit=fit, log=hlog + log, chi2=fit.chi2)
+        except PlepsError as e:
+            row.update(error=str(e), log=e.log)
+        rows.append(row)
+    return rows
+
+
+TAB = "\t"
+
+
+def sample_series_table(rows):
+    """Tab-separated table of sample_series results."""
+    n = max((len(r["fit"].result_lifetimes) for r in rows if "fit" in r), default=0)
+    head = ["file", "E (keV)", "chi2", "mean tau (ps)", "+/-"]
+    for i in range(1, n + 1):
+        head += [f"tau{i} (ps)", "+/-", f"I{i} (%)", "+/-"]
+    head += ["background", "t0 (ch)", "header / error"]
+    lines = [TAB.join(head)]
+    for r in rows:
+        if "fit" in r:
+            f = r["fit"]
+            cells = [r["file"], f"{r['energy']:g}", f"{f.chi2:.4f}", f"{f.result_mean_lifetime:.2f}",
+                     f"{f.fit_err_mean_lifetime:.2f}"]
+            for t, dt, I, dI in zip(f.result_lifetimes, f.fit_err_lt, f.result_intensities, f.fit_err_int):
+                cells += [f"{t:.2f}", f"{dt:.2f}", f"{I:.3f}", f"{dI:.3f}"]
+            cells += [""] * (4 * (n - len(f.result_lifetimes)))
+            cells += [f"{f.result_bg:.3f}", f"{f.result_t0:.2f}", r["header"]]
+        else:
+            cells = [r["file"], f"{r['energy']:g}"] + [""] * (3 + 4 * n + 2) + ["ERROR: " + r["error"]]
+        lines.append(TAB.join(cells))
     return "\n".join(lines)

@@ -10,8 +10,8 @@ test_fit.py      Checks the fit layer (src\fit_runner.py + pleps) without the GU
                  on a noise-free copy of the sample spectrum:
                    C:\Users\a\anaconda3\python.exe dev\test_fit.py
 
-test_gui.py      Drives both tabs (analysis fit, plot options, bad input; resolution
-                 function fit and series) and saves
+test_gui.py      Drives both tabs (fits, cut-outs, fit logs and restored settings,
+                 both kinds of series, bad input) on copies of sample_data and saves
                  screenshots to dev\screenshots (not in git):
                    C:\Users\a\anaconda3\python.exe dev\test_gui.py
                  Without a visible window (no fonts in the screenshots):
