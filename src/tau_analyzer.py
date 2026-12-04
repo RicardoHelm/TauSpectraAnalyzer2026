@@ -1697,8 +1697,10 @@ class FitPage(QtWidgets.QWidget):
 
 
 class SeriesPage(QtWidgets.QWidget):
-    """Tab 'Series': all spectra of a folder fitted with the settings of the
-    'Spectrum analysis' tab; the header of each energy comes from a header folder."""
+    """Tab 'Series': all spectra of a folder fitted with the same settings, either
+    those of the 'Spectrum analysis' tab or own series settings (stop channel, cut-outs
+    and time zero relative to the peak). The header of each energy comes from a header
+    folder."""
 
     BASE_COLS = ["file", "E (keV)", "header", "status"]
 
@@ -1715,8 +1717,22 @@ class SeriesPage(QtWidgets.QWidget):
         self.filter_edit.setText(str(self.settings.value("series/filter", "*.asc")))
         self.header_dir.setText(str(self.settings.value("series/header_dir", "")
                                     or self.settings.value("header_dir", "")))
+        own = self.settings.value("series/own_settings", "")
+        try:
+            self.set_own_settings(json.loads(own) if own else self.DEFAULT_OWN)
+        except (ValueError, TypeError, KeyError):
+            self.set_own_settings(self.DEFAULT_OWN)
+        use_own = str(self.settings.value("series/use_own", "false")).lower() == "true"
+        (self.src_own if use_own else self.src_analysis).setChecked(True)
+        self._on_source()
         if self.spec_dir.text():
             self.scan()
+
+    DEFAULT_OWN = {"components": [[150.0, False, None], [400.0, False, None], [2000.0, False, None]],
+                   "start_fraction": 0.5, "stop_offset": 3000, "cut_out": [],
+                   "bg_mode": "range", "bg_lo": 0, "bg_hi": 0, "bg_value": 1.0, "fix_bg": True,
+                   "t0_fixed": False, "t0_offset": 0.0,
+                   "irf_free": {"fwhms": False, "amps": False, "shifts": False}}
 
     def status(self, msg, ms=5000):
         self.win.statusBar().showMessage(msg, ms)
@@ -1768,12 +1784,29 @@ class SeriesPage(QtWidgets.QWidget):
         gl.addWidget(self.header_info, 1, 0, 1, 3)
         pv.addWidget(box)
 
-        box = QtWidgets.QGroupBox("Fit settings (from the Spectrum analysis tab)")
+        box = QtWidgets.QGroupBox("Fit settings")
         bl = QtWidgets.QVBoxLayout(box)
+        self.src_analysis = QtWidgets.QRadioButton("From the Spectrum analysis tab")
+        self.src_analysis.setToolTip("Use what is set in the Spectrum analysis tab at the moment\n"
+                                     "the series starts (set up there with one spectrum of the series)")
+        self.src_own = QtWidgets.QRadioButton("Own series settings")
+        self.src_own.setToolTip("Settings of this tab only; stop channel, cut-outs and time zero\n"
+                                "are given relative to the peak of each spectrum")
+        grp = QtWidgets.QButtonGroup(self)
+        grp.addButton(self.src_analysis)
+        grp.addButton(self.src_own)
+        bl.addWidget(self.src_analysis)
+        bl.addWidget(self.src_own)
+        self.src_stack = QtWidgets.QStackedWidget()
+
+        # page 0: summary of the analysis tab
+        w0 = QtWidgets.QWidget()
+        l0 = QtWidgets.QVBoxLayout(w0)
+        l0.setContentsMargins(0, 0, 0, 0)
         self.settings_info = QtWidgets.QLabel()
         self.settings_info.setWordWrap(True)
         self.settings_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        bl.addWidget(self.settings_info)
+        l0.addWidget(self.settings_info)
         row = QtWidgets.QHBoxLayout()
         b = QtWidgets.QPushButton("Set up with selected spectrum")
         b.setToolTip("Open the selected spectrum in the Spectrum analysis tab to set up\n"
@@ -1783,7 +1816,14 @@ class SeriesPage(QtWidgets.QWidget):
         b = QtWidgets.QPushButton("Refresh")
         b.clicked.connect(self.update_settings_info)
         row.addWidget(b)
-        bl.addLayout(row)
+        l0.addLayout(row)
+        l0.addStretch(1)
+        self.src_stack.addWidget(w0)
+
+        # page 1: own settings
+        self.src_stack.addWidget(self._build_own_settings())
+        bl.addWidget(self.src_stack)
+        self.src_analysis.toggled.connect(self._on_source)
         pv.addWidget(box)
 
         self.run_btn = QtWidgets.QPushButton("Fit series  (F5)")
@@ -1847,6 +1887,213 @@ class SeriesPage(QtWidgets.QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(split)
 
+    def _build_own_settings(self):
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        b = QtWidgets.QPushButton("Copy from Spectrum analysis tab")
+        b.setToolTip("Fill in the settings of the Spectrum analysis tab (stop channel,\n"
+                     "cut-outs and time zero converted to channels from its peak)")
+        b.clicked.connect(self.copy_from_analysis)
+        lay.addWidget(b)
+
+        lay.addWidget(QtWidgets.QLabel("<b>Lifetime components</b>"))
+        self.own_comp = NumTable([
+            ("τ (ps)", "num", "Start value of the lifetime (or its value if fixed)"),
+            ("fix τ", "check", "Keep this lifetime fixed"),
+            ("I (%)", "num", "Fixed intensity in %; leave empty for a free intensity"),
+        ])
+        lay.addWidget(self.own_comp)
+        row = QtWidgets.QHBoxLayout()
+        for text, slot in (("+", lambda: self.own_comp.add_row([1000.0, False, None])),
+                           ("−", self.own_comp.remove_selected)):
+            b = QtWidgets.QToolButton(text=text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+        gl = QtWidgets.QGridLayout()
+        self.own_start = spin(0.0001, 1.0, 0.5, 4, 0.05)
+        self.own_start.setToolTip("The fit starts at the first channel left of the peak where the\n"
+                                  "counts fall to this fraction of the peak.")
+        gl.addWidget(QtWidgets.QLabel("Start at fraction of peak:"), 0, 0)
+        gl.addWidget(self.own_start, 0, 1)
+        self.own_stop = spin(1, 10 ** 6, 3000, 0, 10, " ch")
+        self.own_stop.setToolTip("Stop channel = peak channel of each spectrum + this many channels")
+        self.own_stop_label = QtWidgets.QLabel()
+        self.own_stop.valueChanged.connect(self._update_own_labels)
+        gl.addWidget(QtWidgets.QLabel("Stop after the peak:"), 1, 0)
+        gl.addWidget(self.own_stop, 1, 1)
+        gl.addWidget(self.own_stop_label, 1, 2)
+        lay.addLayout(gl)
+
+        lay.addWidget(QtWidgets.QLabel("<b>Cut out of the fit</b> (channels from the peak)"))
+        self.own_cut = NumTable([
+            ("from (ch)", "num", "First channel left out, counted from the peak (negative: before it)"),
+            ("to (ch)", "num", "Last channel left out, counted from the peak"),
+        ])
+        self.own_cut.setToolTip("Each spectrum gets these ranges shifted to its own peak channel")
+        lay.addWidget(self.own_cut)
+        row = QtWidgets.QHBoxLayout()
+        b = QtWidgets.QToolButton(text="+")
+        b.clicked.connect(lambda: self.own_cut.add_row([None, None]))
+        row.addWidget(b)
+        b = QtWidgets.QToolButton(text="−")
+        b.clicked.connect(self.own_cut.remove_selected)
+        row.addWidget(b)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+        lay.addWidget(QtWidgets.QLabel("<b>Background and time zero</b>"))
+        gl = QtWidgets.QGridLayout()
+        self.own_bg_range = QtWidgets.QRadioButton("Mean of channels:")
+        self.own_bg_range.setToolTip("Background of each spectrum = mean counts of this channel range")
+        self.own_bg_lo = spin(0, 10 ** 6, 0, 0, 100)
+        self.own_bg_hi = spin(0, 10 ** 6, 0, 0, 100)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.own_bg_lo)
+        row.addWidget(QtWidgets.QLabel("–"))
+        row.addWidget(self.own_bg_hi)
+        gl.addWidget(self.own_bg_range, 0, 0)
+        gl.addLayout(row, 0, 1)
+        self.own_bg_val = QtWidgets.QRadioButton("Value:")
+        self.own_bg_value = spin(0, 1e9, 1.0, 3, 1.0, " counts")
+        gl.addWidget(self.own_bg_val, 1, 0)
+        gl.addWidget(self.own_bg_value, 1, 1)
+        grp = QtWidgets.QButtonGroup(w)
+        grp.addButton(self.own_bg_range)
+        grp.addButton(self.own_bg_val)
+        self.own_bg_fixed = QtWidgets.QCheckBox("fixed")
+        self.own_bg_fixed.setToolTip("Keep the background fixed (otherwise it is a start value)")
+        gl.addWidget(self.own_bg_fixed, 0, 2)
+        self.own_t0_fixed = QtWidgets.QCheckBox("fixed")
+        self.own_t0 = spin(-10 ** 5, 10 ** 5, 0, 2, 0.5, " ch")
+        self.own_t0.setToolTip("Time zero = peak channel + this offset; only used when fixed")
+        gl.addWidget(QtWidgets.QLabel("Time zero (from peak):"), 2, 0)
+        gl.addWidget(self.own_t0, 2, 1)
+        gl.addWidget(self.own_t0_fixed, 2, 2)
+        lay.addLayout(gl)
+
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("Fit IRF from header:"))
+        self.own_irf = {}
+        for key, text in (("fwhms", "FWHMs"), ("amps", "weights"), ("shifts", "shifts")):
+            cb = QtWidgets.QCheckBox(text)
+            cb.setToolTip(f"Fit the {text} of all Gaussians of each header (otherwise kept fixed)")
+            self.own_irf[key] = cb
+            row.addWidget(cb)
+        row.addStretch(1)
+        lay.addLayout(row)
+        return w
+
+    def _on_source(self, *_):
+        self.src_stack.setCurrentIndex(0 if self.src_analysis.isChecked() else 1)
+        self.settings.setValue("series/use_own", self.src_own.isChecked())
+        self.update_settings_info()
+
+    def _channel_ps(self):
+        for e in self.entries:
+            if e.get("channel_width"):
+                return e["channel_width"] * 1000
+        p = self.win.sample
+        return p.spectrum.channel_width * 1000 if p.spectrum is not None else None
+
+    def _update_own_labels(self, *_):
+        ps = self._channel_ps()
+        self.own_stop_label.setText(f"= {self.own_stop.value() * ps / 1000:.2f} ns" if ps else "")
+
+    # ---------------------------------------------------- own series settings
+    def own_settings(self):
+        """Own settings as a plain dict (stored in QSettings). Raises ValueError for bad input."""
+        t = self.own_comp
+        comps = []
+        for r in range(t.rowCount()):
+            try:
+                tau, fix, inten = t.value(r, 0), t.value(r, 1), t.value(r, 2)
+            except ValueError:
+                raise ValueError(f"Component {r + 1}: enter numbers.")
+            if tau is None:
+                raise ValueError(f"Component {r + 1}: enter a lifetime.")
+            comps.append([tau, fix, inten])
+        cuts = []
+        for r in range(self.own_cut.rowCount()):
+            try:
+                a, b = self.own_cut.value(r, 0), self.own_cut.value(r, 1)
+            except ValueError:
+                raise ValueError(f"Cut-out range {r + 1}: enter channel numbers.")
+            if a is None and b is None:
+                continue
+            if a is None or b is None:
+                raise ValueError(f"Cut-out range {r + 1}: enter the first and the last channel.")
+            a, b = int(round(a)), int(round(b))
+            cuts.append([min(a, b), max(a, b)])
+        return {"components": comps, "start_fraction": self.own_start.value(),
+                "stop_offset": int(self.own_stop.value()), "cut_out": cuts,
+                "bg_mode": "range" if self.own_bg_range.isChecked() else "value",
+                "bg_lo": int(self.own_bg_lo.value()), "bg_hi": int(self.own_bg_hi.value()),
+                "bg_value": self.own_bg_value.value(), "fix_bg": self.own_bg_fixed.isChecked(),
+                "t0_fixed": self.own_t0_fixed.isChecked(), "t0_offset": self.own_t0.value(),
+                "irf_free": {k: cb.isChecked() for k, cb in self.own_irf.items()}}
+
+    def set_own_settings(self, d):
+        self.own_comp.set_rows([[c[0], bool(c[1]), c[2]] for c in d["components"]])
+        self.own_start.setValue(float(d["start_fraction"]))
+        self.own_stop.setValue(int(d["stop_offset"]))
+        self.own_cut.set_rows([[a, b] for a, b in d["cut_out"]])
+        (self.own_bg_range if d["bg_mode"] == "range" else self.own_bg_val).setChecked(True)
+        self.own_bg_lo.setValue(int(d["bg_lo"]))
+        self.own_bg_hi.setValue(int(d["bg_hi"]))
+        self.own_bg_value.setValue(float(d["bg_value"]))
+        self.own_bg_fixed.setChecked(bool(d["fix_bg"]))
+        self.own_t0_fixed.setChecked(bool(d["t0_fixed"]))
+        self.own_t0.setValue(float(d["t0_offset"]))
+        for k, cb in self.own_irf.items():
+            cb.setChecked(bool(d.get("irf_free", {}).get(k, False)))
+        self._update_own_labels()
+
+    def own_template(self):
+        """(template, template_peak, bg_range, irf_free) from the own settings: the template
+        is relative to peak channel 0, so sample_series shifts it to each spectrum's peak."""
+        d = self.own_settings()
+        if not d["components"]:
+            raise ValueError("Enter at least one lifetime component.")
+        bg_range = None
+        if d["bg_mode"] == "range":
+            if d["bg_hi"] <= d["bg_lo"]:
+                raise ValueError("Background: the channel range end must be larger than its start.")
+            bg_range = (d["bg_lo"], d["bg_hi"])
+        req = fr.FitRequest(
+            components=[fr.Component(t, f, i) for t, f, i in d["components"]],
+            gaussians=[], start_fraction=d["start_fraction"], stop_channel=d["stop_offset"],
+            exclusions=[tuple(c) for c in d["cut_out"]], background=d["bg_value"],
+            fix_background=d["fix_bg"], fixed_t0=d["t0_offset"] if d["t0_fixed"] else None)
+        return req, 0, bg_range, d["irf_free"]
+
+    def copy_from_analysis(self):
+        p = self.win.sample
+        if p.spectrum is None:
+            self._error("Copy settings", "Load a spectrum in the Spectrum analysis tab first.")
+            return
+        try:
+            req = p.build_request()
+        except ValueError as e:
+            self._error("Copy settings", f"Settings of the Spectrum analysis tab: {e}")
+            return
+        peak = int(p.spectrum.peak_channel)
+        lo, hi = int(p.bg_lo.value()), int(p.bg_hi.value())
+        free = {k: any(g.free.get(k) for g in req.gaussians) for k in ("fwhms", "amps", "shifts")}
+        self.set_own_settings({
+            "components": [[c.lifetime, c.fix_lifetime, c.intensity] for c in req.components],
+            "start_fraction": req.start_fraction, "stop_offset": req.stop_channel - peak,
+            "cut_out": [[a - peak, b - peak] for a, b in req.exclusions],
+            "bg_mode": "range" if hi > lo else "value", "bg_lo": lo, "bg_hi": hi,
+            "bg_value": req.background, "fix_bg": req.fix_background,
+            "t0_fixed": req.fixed_t0 is not None,
+            "t0_offset": 0.0 if req.fixed_t0 is None else req.fixed_t0 - peak, "irf_free": free})
+        self.src_own.setChecked(True)
+        self.status(f"Settings copied from {os.path.basename(p.spectrum_path)} (peak channel {peak})")
+
     def _choose(self, edit, title):
         d = QtWidgets.QFileDialog.getExistingDirectory(self, title, edit.text())
         if d:
@@ -1872,7 +2119,8 @@ class SeriesPage(QtWidgets.QWidget):
                     path = os.path.join(folder, n)
                     try:
                         spec, _ = fr.load_spectrum(path)
-                        self.entries.append({"path": path, "file": n, "energy": spec.energy})
+                        self.entries.append({"path": path, "file": n, "energy": spec.energy,
+                                             "channel_width": spec.channel_width})
                     except fr.PlepsError as e:
                         self.entries.append({"path": path, "file": n, "energy": np.nan,
                                              "error": f"not readable: {e}"})
@@ -1880,6 +2128,7 @@ class SeriesPage(QtWidgets.QWidget):
                 QtWidgets.QApplication.restoreOverrideCursor()
             self.entries.sort(key=lambda x: (np.isnan(x["energy"]), x["energy"], x["file"]))
             self.settings.setValue("series/spectra_dir", folder)
+            self._update_own_labels()
             self.settings.setValue("series/filter", self.filter_edit.text())
         self.update_headers()
 
@@ -1966,6 +2215,7 @@ class SeriesPage(QtWidgets.QWidget):
 
     # ------------------------------------------------------------- settings
     def update_settings_info(self):
+        self._update_own_labels()
         p = self.win.sample
         if p.spectrum is None:
             self.settings_info.setText("<span style='color:#d62728'>Load one spectrum of the series in the "
@@ -2010,16 +2260,27 @@ class SeriesPage(QtWidgets.QWidget):
             problems.append("Tick the spectra to fit.")
         if not os.path.isdir(folder):
             problems.append("Choose the header folder.")
-        if p.spectrum is None:
-            problems.append("Set up the fit in the Spectrum analysis tab with one spectrum of the series.")
-        try:
-            template = p.build_request() if p.spectrum is not None else None
-        except ValueError as e:
-            problems.append(f"Fit settings: {e}")
+        template = None
+        if self.src_own.isChecked():
+            try:
+                template, peak, bg_range, irf_free = self.own_template()
+                self.save_settings()
+            except ValueError as e:
+                problems.append(f"Series settings: {e}")
+        elif p.spectrum is None:
+            problems.append("Set up the fit in the Spectrum analysis tab with one spectrum of the series\n"
+                            "or choose 'Own series settings'.")
+        else:
+            try:
+                template = p.build_request()
+                peak, irf_free = int(p.spectrum.peak_channel), None
+                lo, hi = int(p.bg_lo.value()), int(p.bg_hi.value())
+                bg_range = (lo, hi) if hi > lo else None
+            except ValueError as e:
+                problems.append(f"Fit settings: {e}")
         if problems:
             self._error("Fit series", "\n".join(problems))
             return
-        lo, hi = int(p.bg_lo.value()), int(p.bg_hi.value())
         for e in self.entries:
             e.pop("result_status", None)
             e.pop("result_cells", None)
@@ -2028,10 +2289,10 @@ class SeriesPage(QtWidgets.QWidget):
         self.progress.setValue(0)
         self.run_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
+        self._source_note = "series, own settings" if self.src_own.isChecked() else "series"
         self.series_worker = SeriesWorker(
             fr.sample_series, paths=[e["path"] for e in sel], template=template,
-            template_peak=int(p.spectrum.peak_channel), header_folder=folder,
-            bg_range=(lo, hi) if hi > lo else None)
+            template_peak=peak, header_folder=folder, bg_range=bg_range, irf_free=irf_free)
         self.series_worker.progress.connect(self._on_progress)
         self.series_worker.done.connect(self._done)
         self.series_worker.start()
@@ -2060,7 +2321,7 @@ class SeriesPage(QtWidgets.QWidget):
             if "request" in r:
                 d = fitlog.settings_dict("sample", r["request"], r.get("header", ""), r.get("bg_range"))
                 p._write_log(r["path"], r["spectrum"], d, fit=r.get("fit"), error=r.get("error", ""),
-                             note="series", ensure=True)
+                             note=self._source_note, ensure=True)
         self.fill_table(rows)
         draw_lifetime_series(self.figure, rows)
         self.canvas.draw_idle()
@@ -2107,6 +2368,11 @@ class SeriesPage(QtWidgets.QWidget):
         return False
 
     def save_settings(self):
+        try:
+            self.settings.setValue("series/own_settings", json.dumps(self.own_settings()))
+        except ValueError:
+            pass
+        self.settings.setValue("series/use_own", self.src_own.isChecked())
         self.settings.setValue("series/spectra_dir", self.spec_dir.text())
         self.settings.setValue("series/filter", self.filter_edit.text())
         self.settings.setValue("series/header_dir", self.header_dir.text())

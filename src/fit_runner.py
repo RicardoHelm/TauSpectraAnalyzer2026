@@ -372,11 +372,13 @@ def _shift_range(r, d):
 
 
 def sample_series(paths, template: FitRequest, template_peak: int, header_folder: str,
-                  bg_range=None, progress=None, cancelled=lambda: False):
+                  bg_range=None, irf_free=None, progress=None, cancelled=lambda: False):
     """Lifetime fit of several spectra with the same settings. Each spectrum gets the
     header of its energy from header_folder; the 'fit' marks of the IRF table are
     kept when the header has as many Gaussians. Stop channel and cut-out ranges keep
     their distance to the peak; the background is the mean of bg_range if given.
+    irf_free ({"fwhms": bool, "amps": bool, "shifts": bool}) applies to all Gaussians
+    of every header instead of the template's marks.
     Returns a list of dicts (one per file) with the results or the error."""
     loaded, rows = [], []
     for p in paths:
@@ -400,7 +402,8 @@ def sample_series(paths, template: FitRequest, template_peak: int, header_folder
             rf, hlog = load_header(header)
             req = shifted_request(template, template_peak, spec, bg_range)
             same = len(rf.fwhms) == len(template.gaussians)
-            req.gaussians = [IrfGaussian(w, a, s, dict(template.gaussians[j].free) if same else None)
+            req.gaussians = [IrfGaussian(w, a, s, dict(irf_free) if irf_free is not None
+                                         else dict(template.gaussians[j].free) if same else None)
                              for j, (w, a, s) in enumerate(zip(rf.fwhms, rf.amps, rf.shifts))]
             for g in req.gaussians:
                 if g.free is None:

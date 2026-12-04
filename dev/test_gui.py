@@ -189,6 +189,42 @@ for e in ser.entries:
         assert e["result_status"].startswith("χ²"), e
 assert ser.table.columnCount() > 4
 w.grab().save(os.path.join(OUT, "4_series_tab.png"))
+# own series settings: copied from the analysis tab, then independent of it
+ser.copy_from_analysis()
+assert ser.src_own.isChecked() and ser.src_stack.currentIndex() == 1
+own = ser.own_settings()
+assert own["stop_offset"] == 3000 and own["bg_mode"] == "range" and own["bg_lo"] == 6144, own
+assert [c[0] for c in own["components"]] == [150, 400], own
+s.comp_table.set_rows([[999, True, None]])                # must not affect the series now
+s.start_frac.setValue(0.2)
+ser.own_cut.add_row([2500, 2600])                        # cut-out relative to the peak
+ser.own_irf["fwhms"].setChecked(True)
+ser._check_all(True)
+before = {p: entries(p) for p in ref_files}
+ser.run_fit()
+wait(ser, series=True)
+assert not errors, errors
+rows = ser.rows
+assert len(rows) == 3 and all("fit" in x for x in rows), [x.get("error") for x in rows]
+for x in rows:
+    peak = x["spectrum"].peak_channel
+    assert x["request"].exclusions == [(peak + 2500, peak + 2600)], x["request"].exclusions
+    assert x["request"].stop_channel == peak + 3000
+    assert x["request"].start_fraction == 0.5
+    assert all(g.free["fwhms"] and not g.free["amps"] for g in x["request"].gaussians)
+    assert abs(x["fit"].result_lifetimes[0] - 180) < 15, x["fit"].result_lifetimes
+for p in ref_files:
+    assert entries(p) == before[p] + 1
+    assert "series, own settings" in fitlog.read_log(p)
+print(ta.fr.sample_series_table(rows))
+ser.save_settings()
+st = QtCore.QSettings(ta.SETTINGS_KEY, ta.SETTINGS_KEY)
+assert st.value("series/use_own") in (True, "true")
+assert '"cut_out": [[2500, 2600]]' in st.value("series/own_settings")
+w.grab().save(os.path.join(OUT, "5_series_own_settings.png"))
+ser.src_analysis.setChecked(True)
+assert ser.src_stack.currentIndex() == 0
+
 # missing header folder gives a message
 ser.header_dir.setText(os.path.join(WORK, "nope"))
 ser.update_headers()

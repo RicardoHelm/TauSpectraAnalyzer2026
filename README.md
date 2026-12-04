@@ -18,8 +18,11 @@ picked in the plot; overlapping ranges are merged.
 
 Series tab: choose the folder with the spectra (file filter, e.g. `*.asc`) and the header folder;
 the table lists every spectrum with its energy and matching header, tick the ones to fit. All are
-fitted with the settings of the Spectrum analysis tab (set up there with one spectrum of the
-series); each spectrum gets the header of its energy. Results as table and plots versus energy,
+fitted with the same settings, chosen in the tab: either those of the Spectrum analysis tab (set
+up there with one spectrum of the series) or own series settings (components, start fraction,
+stop channel / cut-outs / time zero relative to each spectrum's peak, background range or value,
+which IRF parameters to fit); "Copy from Spectrum analysis tab" fills these in as a starting
+point. Each spectrum gets the header of its energy. Results as table and plots versus energy,
 and every spectrum's fit log gets the entry. Double-click a row to open it in the analysis tab.
 
 Fit log: next to each spectrum, `<name>_fitlog.txt` is created when the spectrum is loaded for the
