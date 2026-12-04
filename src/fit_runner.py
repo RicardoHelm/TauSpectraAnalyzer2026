@@ -196,3 +196,136 @@ def results_table(fit):
         rows.append([f"IRF{j} weight (%)", f"{a:.4f}", ""])
         rows.append([f"IRF{j} shift (ps)", f"{s:.3f}", ""])
     return "\n".join("\t".join(r) for r in rows)
+
+
+# ---------------------------------------------------------------------------
+# Resolution function (IRF) fit with a reference sample of known lifetimes
+
+DEFAULT_HEADER_PATTERN = "header_{E:.2f}.dat"
+
+
+def start_gaussians(n: int, fwhm: float, free=("fwhms", "amps", "shifts"), fixed_t0=False):
+    """Start values for an IRF of n Gaussians around one start FWHM (ps):
+    widths fwhm ... 1.8 fwhm, weights falling geometrically, shifts 0 ... 0.4 fwhm
+    (the pattern of the pleps defaults, scaled). With a free t0 the shift of
+    Gaussian 1 stays fixed, it defines the time origin."""
+    if n == 1:
+        fwhms, amps, shifts = np.array([fwhm]), np.array([100.0]), np.array([0.0])
+    else:
+        fwhms = fwhm * np.linspace(1.0, 1.8, n)
+        amps = np.geomspace(1.0, 0.1, n)
+        amps = 100 * amps / amps.sum()
+        shifts = np.linspace(0.0, 0.4 * fwhm, n)
+    out = []
+    for j in range(n):
+        f = {k: k in free for k in IRF_KEYS}
+        if n == 1:
+            f["amps"] = False          # a single weight is always 100 %
+        if j == 0 and not fixed_t0:
+            f["shifts"] = False
+        out.append(IrfGaussian(float(fwhms[j]), float(amps[j]), float(shifts[j]), f))
+    return out
+
+
+def effective_fwhm(fwhms, amps, shifts):
+    """FWHM (ps) of the summed Gaussians, found numerically."""
+    fwhms, amps, shifts = (np.asarray(x, float) for x in (fwhms, amps, shifts))
+    sig = fwhms / (2 * np.sqrt(2 * np.log(2)))
+    t = np.linspace((shifts - 4 * sig).min(), (shifts + 4 * sig).max(), 20001)
+    y = sum(a / s * np.exp(-0.5 * ((t - sh) / s) ** 2) for s, a, sh in zip(sig, amps, shifts))
+    above = np.nonzero(y >= y.max() / 2)[0]
+    return float(t[above[-1]] - t[above[0]])
+
+
+def header_file_name(pattern: str, spectrum) -> str:
+    """File name from a pattern with {E} (energy in keV, format spec allowed) and {name}."""
+    name = re.sub(r'[\/:*?"<>|]', "_", str(spectrum.name))
+    return pattern.format(E=spectrum.energy, name=name)
+
+
+def shifted_request(template: FitRequest, template_peak: int, spectrum,
+                    bg_range=None) -> FitRequest:
+    """Copy of template for another spectrum: stop channel and exclusion ranges keep
+    their distance to the peak; the background is the mean of bg_range if given."""
+    d = int(spectrum.peak_channel) - int(template_peak)
+    n = len(spectrum.spect)
+    req = FitRequest(
+        components=[Component(c.lifetime, c.fix_lifetime, c.intensity) for c in template.components],
+        gaussians=[IrfGaussian(g.fwhm, g.weight, g.shift, dict(g.free)) for g in template.gaussians],
+        start_fraction=template.start_fraction,
+        stop_channel=min(n - 1, template.stop_channel + d),
+        exclusions=[(a + d, b + d) for a, b in template.exclusions],
+        background=template.background, fix_background=template.fix_background,
+        fixed_t0=None if template.fixed_t0 is None else template.fixed_t0 + d)
+    if bg_range is not None:
+        lo, hi = bg_range
+        if not 0 <= lo < hi < n:
+            raise PlepsError(f"Background range {lo}-{hi} lies outside the spectrum (0-{n - 1}).")
+        req.background = float(np.mean(spectrum.spect[lo:hi + 1]))
+    return req
+
+
+def irf_series(paths, template: FitRequest, template_peak: int, out_dir: str,
+               pattern: str = DEFAULT_HEADER_PATTERN, bg_range=None, chain=True,
+               progress=None, cancelled=lambda: False):
+    """IRF fit of several reference spectra, one header file each.
+
+    Spectra are fitted in order of energy. With chain, each fit starts from the IRF
+    of the previous successful fit. progress(i, n, text) is called before each file.
+    Returns a list of dicts (one per file) with the results or the error."""
+    loaded = []
+    rows = []
+    for p in paths:
+        try:
+            spec, _ = load_spectrum(p)
+            loaded.append((spec.energy, p, spec))
+        except PlepsError as e:
+            rows.append({"file": os.path.basename(p), "path": p, "energy": np.nan, "error": str(e),
+                         "log": e.log})
+    loaded.sort(key=lambda x: x[0])
+    start = [IrfGaussian(g.fwhm, g.weight, g.shift, dict(g.free)) for g in template.gaussians]
+    for i, (energy, p, spec) in enumerate(loaded):
+        if cancelled():
+            break
+        if progress:
+            progress(i, len(loaded), os.path.basename(p))
+        row = {"file": os.path.basename(p), "path": p, "energy": energy}
+        try:
+            req = shifted_request(template, template_peak, spec, bg_range)
+            req.gaussians = [IrfGaussian(g.fwhm, g.weight, g.shift, dict(g.free)) for g in start]
+            fit, log = run_fit(req, spec)
+            header = os.path.join(out_dir, header_file_name(pattern, spec))
+            _, hlog = run_captured(fit.save_header, header)
+            row.update(fit=fit, header=header, log=log + hlog, chi2=fit.chi2,
+                       eff_fwhm=effective_fwhm(fit.result_irf_fwhms, fit.result_irf_amps,
+                                               fit.result_irf_shifts))
+            if chain:
+                for g, w, a, s in zip(start, fit.result_irf_fwhms, fit.result_irf_amps,
+                                      fit.result_irf_shifts):
+                    g.fwhm, g.weight, g.shift = float(w), float(a), float(s)
+        except PlepsError as e:
+            row.update(error=str(e), log=e.log)
+        rows.append(row)
+    return rows
+
+
+def series_table(rows):
+    """Tab-separated table of irf_series results."""
+    n = max((len(r["fit"].result_irf_fwhms) for r in rows if "fit" in r), default=0)
+    head = ["file", "E (keV)", "chi2", "eff. FWHM (ps)", "t0 (ch)"]
+    for j in range(1, n + 1):
+        head += [f"FWHM{j} (ps)", f"weight{j} (%)", f"shift{j} (ps)"]
+    head += ["header / error"]
+    lines = ["\t".join(head)]
+    for r in rows:
+        if "fit" in r:
+            f = r["fit"]
+            cells = [r["file"], f"{r['energy']:g}", f"{r['chi2']:.4f}", f"{r['eff_fwhm']:.1f}",
+                     f"{f.result_t0:.2f}"]
+            for w, a, s in zip(f.result_irf_fwhms, f.result_irf_amps, f.result_irf_shifts):
+                cells += [f"{w:.2f}", f"{a:.3f}", f"{s:.2f}"]
+            cells += [""] * (3 * (n - len(f.result_irf_fwhms))) + [r["header"]]
+        else:
+            cells = [r["file"], f"{r['energy']:g}"] + [""] * (3 + 3 * n) + ["ERROR: " + r["error"]]
+        lines.append("\t".join(cells))
+    return "\n".join(lines)

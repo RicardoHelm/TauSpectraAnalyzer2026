@@ -7,6 +7,12 @@ lifetimes or intensities, fit range with exclusion ranges, background (fixed or 
 time zero. Shows data, fit, components, resolution function and residuals; saves results,
 a new header file and the plot. Same setup as the Tau Spectra Viewer (Tau_Spectra_Viewer2026).
 
+Resolution function fit: with a reference sample of known lifetimes (saved as presets) the
+Gaussians of the resolution function are fitted and written as header file — for one spectrum,
+or as a series over several reference spectra (e.g. all energies of a beam time) with one header
+per energy and a table/plot of the widths versus energy. Sample spectra loaded afterwards pick
+up their header by energy.
+
 ## Layout
 
 - `src/pleps.py` – the fitting library (unchanged copy of `PALS_Auswertungen/pleps/pleps.py`)

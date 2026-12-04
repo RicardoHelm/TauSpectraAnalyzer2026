@@ -77,5 +77,60 @@ print("start values after 'Use fit results':",
 for name, func in (("results.txt", w.fit.save), ("header_test.dat", w.fit.save_header)):
     ta.fr.run_captured(func, os.path.join(OUT, name))
 print("saved results and header to", OUT)
+# ---- resolution function fit with the synthetic reference (180 / 380 ps, IRF 255 + 420 ps at 6 keV)
+REF = os.path.join(DATA, "reference")
+w.load_spectrum(os.path.join(REF, "reference_6.00keV.asc"))
+w.ref_combo.setEditText("synthetic reference")
+w.ref_lifetimes.setText("180, 380")
+w.ref_intensities.setText("")
+w.save_reference()
+w.irf_n.setValue(2)
+w.irf_fwhm0.setValue(250)
+w.setup_irf_fit()
+assert w.comp_table.rowCount() == 2 and w.comp_table.value(0, 1), "reference lifetimes not fixed"
+w.bg_lo.setValue(6144)
+w.bg_hi.setValue(8191)
+w.apply_bg_range()
+wait_fit()
+assert not errors, errors
+f = w.fit
+print("IRF fit: chi2 = %.3f, FWHM =" % f.chi2, f.result_irf_fwhms.round(1), "weights =",
+      f.result_irf_amps.round(1), "shifts =", f.result_irf_shifts.round(1))
+assert abs(f.result_irf_fwhms[0] - 255) < 8 and abs(f.result_irf_fwhms[1] - 420) < 40, f.result_irf_fwhms
+shot("4_irf_fit")
+
+# series over all three energies, file dialogs answered by the test
+hdr = os.path.join(OUT, "headers")
+os.makedirs(hdr, exist_ok=True)
+QtWidgets.QFileDialog.getOpenFileNames = staticmethod(
+    lambda *a, **k: ([os.path.join(REF, n) for n in sorted(os.listdir(REF))], ""))
+QtWidgets.QFileDialog.getExistingDirectory = staticmethod(lambda *a, **k: hdr)
+shown = []
+
+
+def fake_exec(dlg):
+    shown.append(dlg)
+    dlg.resize(1000, 650)
+    dlg.show()
+    app.processEvents()
+    dlg.grab().save(os.path.join(OUT, "5_series.png"))
+
+
+ta.SeriesDialog.exec_ = fake_exec
+w.run_irf_series()
+while w.series_worker.isRunning():
+    app.processEvents()
+    w.series_worker.wait(50)
+app.processEvents()
+assert shown, "series dialog not shown"
+rows = shown[0].rows
+assert all("fit" in r for r in rows), [r.get("error") for r in rows]
+print(ta.fr.series_table(rows))
+assert sorted(os.listdir(hdr)) == ["header_11.00.dat", "header_2.00.dat", "header_6.00.dat"]
+
+# a sample spectrum now finds its header from the series folder
+w.restore_sample_setup()
+w.load_spectrum(os.path.join(REF, "reference_11.00keV.asc"))
+assert os.path.dirname(w.header_path) == hdr, w.header_path
 w.close()
 print("GUI test passed")

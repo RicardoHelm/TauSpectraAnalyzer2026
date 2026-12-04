@@ -27,31 +27,37 @@ BACKGROUND = 20.0                       # counts per channel
 SEED = 1
 
 
-def model():
+def model(lifetimes=None, intensities=None, fwhms=None, weights=None, shifts=None):
     """Binned lifetime spectrum: sum of exponentials convolved with the Gaussian IRF."""
+    lifetimes = LIFETIMES if lifetimes is None else lifetimes
+    intensities = INTENSITIES if intensities is None else intensities
+    fwhms = IRF_FWHMS if fwhms is None else fwhms
+    weights = IRF_WEIGHTS if weights is None else weights
+    shifts = IRF_SHIFTS if shifts is None else shifts
     ps = CHANNEL_WIDTH * 1000
     sub = 10                                        # sub-steps per channel
     t = (np.arange(CHANNELS * sub) / sub - T0) * ps    # ps, left edges of sub-steps
     dt = ps / sub
     decay = np.zeros_like(t)
-    for tau, I in zip(LIFETIMES, INTENSITIES):
+    for tau, I in zip(lifetimes, intensities):
         decay += np.where(t >= 0, I / 100 / tau * np.exp(-np.clip(t, 0, None) / tau), 0)
     k = np.arange(-int(2000 / dt), int(2000 / dt) + 1) * dt
     irf = np.zeros_like(k)
-    for w, a, s in zip(IRF_FWHMS, IRF_WEIGHTS, IRF_SHIFTS):
+    for w, a, s in zip(fwhms, weights, shifts):
         sig = w / (2 * np.sqrt(2 * np.log(2)))
         irf += a / 100 * np.exp(-0.5 * ((k - s) / sig) ** 2) / (sig * np.sqrt(2 * np.pi))
     conv = np.convolve(decay, irf, mode="same") * dt * dt
     return COUNTS * conv.reshape(CHANNELS, sub).sum(axis=1) + BACKGROUND
 
 
-def write_spectrum(name, data):
-    path = os.path.join(OUT, name + ".asc")
+def write_spectrum(name, data, energy=None, folder=None):
+    energy = ENERGY if energy is None else energy
+    path = os.path.join(folder or OUT, name + ".asc")
     with open(path, "w") as f:
         f.write("[Probe]\n")
         f.write(f"Name= {name}\n")
         f.write(f"Kanalbreite= {CHANNEL_WIDTH}\n")
-        f.write(f"Eingestellter Wert= {ENERGY}\n")
+        f.write(f"Eingestellter Wert= {energy:.2f}\n")
         f.write("[Daten]\n")
         for v in data[::-1]:                        # PLEPS files store the time axis reversed
             f.write(f"{int(v)}\n")
@@ -82,6 +88,25 @@ def write_header(spec_file):
     return path
 
 
+# Reference sample for the resolution function fit: known lifetimes, the IRF gets
+# wider with energy (values made up for testing).
+REF_LIFETIMES = [180.0, 380.0]          # ps
+REF_INTENSITIES = [80.0, 20.0]          # %
+REF_SERIES = {                          # energy (keV): (FWHMs, weights, shifts)
+    2.0: ([240.0, 400.0], [85.0, 15.0], [0.0, 25.0]),
+    6.0: ([255.0, 420.0], [80.0, 20.0], [0.0, 30.0]),
+    11.0: ([270.0, 450.0], [75.0, 25.0], [0.0, 35.0]),
+}
+
+
+def write_reference_series(rng):
+    folder = os.path.join(OUT, "reference")
+    os.makedirs(folder, exist_ok=True)
+    for energy, (w, a, s) in REF_SERIES.items():
+        data = rng.poisson(model(REF_LIFETIMES, REF_INTENSITIES, w, a, s))
+        print("wrote", write_spectrum(f"reference_{energy:.2f}keV", data, energy, folder))
+
+
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     rng = np.random.default_rng(SEED)
@@ -89,3 +114,4 @@ if __name__ == "__main__":
     spec = write_spectrum(name, rng.poisson(model()))
     print("wrote", spec)
     print("wrote", write_header(name + ".asc"))
+    write_reference_series(rng)
