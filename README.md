@@ -16,6 +16,10 @@ up their header by energy.
 Cut-out ranges: channel ranges (e.g. backscatter peaks) can be left out of the fit, typed in or
 picked in the plot; overlapping ranges are merged.
 
+The cut-out and header boxes fold up to one summary line (click the title); active cut-outs and
+a header that does not match the spectrum are shown in orange even when folded. The fit button
+stays visible below the settings.
+
 Series tab: choose the folder with the spectra (file filter, e.g. `*.asc`) and the header folder;
 the table lists every spectrum with its energy and matching header, tick the ones to fit. All are
 fitted with the same settings, chosen in the tab: either those of the Spectrum analysis tab (set

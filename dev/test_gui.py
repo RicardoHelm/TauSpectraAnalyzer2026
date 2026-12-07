@@ -24,7 +24,8 @@ import tau_analyzer as ta  # noqa: E402
 OUT = os.path.join(HERE, "screenshots")
 WORK = os.path.join(OUT, "work")
 shutil.rmtree(WORK, ignore_errors=True)
-shutil.copytree(os.path.join(HERE, "sample_data"), WORK)
+shutil.copytree(os.path.join(HERE, "sample_data"), WORK,   # without fit logs from own trials
+                ignore=shutil.ignore_patterns("*" + fitlog.SUFFIX))
 DATA, REF = WORK, os.path.join(WORK, "reference")
 HDR = os.path.join(WORK, "headers")
 os.makedirs(HDR)
@@ -84,7 +85,7 @@ assert app.palette().color(app.palette().Window).value() < 128
 spec_path = os.path.join(DATA, "synthetic_11.00keV.asc")
 s.load_spectrum(spec_path)
 assert os.path.exists(fitlog.log_path(spec_path)), "fit log not created on first load"
-assert s.header_path.endswith("header11.00.dat"), "header not auto-loaded"
+assert s.header_path.endswith("header11.00.dat"), ("header not auto-loaded", s.header_path)
 wait(s)
 assert not errors, errors
 print("sample fit: chi2 = %.3f, tau =" % s.fit.chi2, s.fit.result_lifetimes.round(1))
@@ -98,6 +99,17 @@ wait(s)
 assert not errors, errors
 assert not ((s.fit.channels >= 3000) & (s.fit.channels <= 3150)).any(), "cut-out not applied"
 shot(s, "2_fit_cut_out")
+# collapsed boxes keep a summary; the fit button stays outside the scroll area
+assert not s.cut_box.is_expanded() and not s.irf_box.is_expanded() and r.irf_box.is_expanded()
+assert "151 channels cut" in s.cut_box.summary.text(), s.cut_box.summary.text()
+assert "header11.00.dat" in s.irf_box.summary.text() and "2 Gaussians" in s.irf_box.summary.text()
+assert not isinstance(s.fit_btn.parent().parent(), QtWidgets.QScrollArea)
+assert s.fit_btn.visibleRegion().boundingRect().height() > 30, "fit button not visible"
+s.cut_box.button.click()
+assert s.cut_box.is_expanded() and s.cut_table.isVisible()
+assert QtCore.QSettings(ta.SETTINGS_KEY, ta.SETTINGS_KEY).value("collapsed/cut_box") in (False, "false")
+shot(s, "2b_cut_box_open")
+s.cut_box.button.click()
 assert entries(spec_path) == 2, fitlog.read_log(spec_path)
 
 # bad input gives a message, not a crash

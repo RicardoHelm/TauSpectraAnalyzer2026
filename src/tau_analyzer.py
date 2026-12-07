@@ -296,6 +296,50 @@ class CheckCell(QtWidgets.QWidget):
         self.box.setChecked(on)
 
 
+class CollapsibleBox(QtWidgets.QFrame):
+    """Group box that folds up to one line: title plus a short summary of its content.
+    Lay out the content in self.body. Open/closed is remembered under settings key."""
+
+    def __init__(self, title, settings, key, expanded=True):
+        super().__init__()
+        self.settings, self.key = settings, "collapsed/" + key
+        self.setFrameShape(QtWidgets.QFrame.StyledPanel)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(4, 2, 4, 4)
+        lay.setSpacing(2)
+        head = QtWidgets.QHBoxLayout()
+        self.button = QtWidgets.QToolButton(text=title)
+        self.button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.button.setAutoRaise(True)
+        self.button.setToolTip("Click to show or hide")
+        self.button.clicked.connect(lambda: self.set_expanded(not self._open))
+        head.addWidget(self.button)
+        self.summary = QtWidgets.QLabel()
+        self.summary.setTextFormat(Qt.RichText)
+        self.summary.setWordWrap(True)
+        head.addWidget(self.summary, 1)
+        head.addStretch(0)
+        lay.addLayout(head)
+        self.body = QtWidgets.QWidget()
+        lay.addWidget(self.body)
+        stored = settings.value(self.key)
+        open_ = expanded if stored is None else str(stored).lower() == "false"
+        self.set_expanded(open_)
+
+    def set_expanded(self, on):
+        self._open = bool(on)
+        self.button.setArrowType(Qt.DownArrow if on else Qt.RightArrow)
+        self.body.setVisible(on)
+        self.summary.setVisible(not on)
+        self.settings.setValue(self.key, not on)
+
+    def is_expanded(self):
+        return self._open
+
+    def set_summary(self, text, warn=False):
+        self.summary.setText(f"<span style='color:#e8803a'><b>{text}</b></span>" if warn else text)
+
+
 class NumTable(QtWidgets.QTableWidget):
     """Table of number cells and check boxes; columns given as (title, kind, tooltip)
     with kind 'num' or 'check'."""
@@ -473,8 +517,11 @@ class FitPage(QtWidgets.QWidget):
         pv.addWidget(box)
 
         # ---- cut-out ranges
-        box = QtWidgets.QGroupBox("Cut out of the fit (e.g. backscatter peaks)")
-        bl = QtWidgets.QVBoxLayout(box)
+        box = self.cut_box = CollapsibleBox("Cut out of the fit", self.settings, self.prefix + "cut_box",
+                                            expanded=False)
+        box.setToolTip("Channel ranges left out of the fit, e.g. backscatter peaks")
+        bl = QtWidgets.QVBoxLayout(box.body)
+        bl.setContentsMargins(4, 0, 4, 0)
         self.cut_table = NumTable([
             ("from (ch)", "num", "First channel left out of the fit"),
             ("to (ch)", "num", "Last channel left out of the fit"),
@@ -544,7 +591,6 @@ class FitPage(QtWidgets.QWidget):
         f.setBold(True)
         self.fit_btn.setFont(f)
         self.fit_btn.clicked.connect(self.run_fit)
-        pv.addWidget(self.fit_btn)
 
         if self.irf_mode:
             self._build_series_box(pv)
@@ -555,6 +601,12 @@ class FitPage(QtWidgets.QWidget):
         scroll.setWidget(panel)
         scroll.setMinimumWidth(430)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # the fit button stays visible below the scrolling settings
+        left = QtWidgets.QWidget()
+        ll = QtWidgets.QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 4)
+        ll.addWidget(scroll, 1)
+        ll.addWidget(self.fit_btn)
 
         # ---- plot
         plot_w = QtWidgets.QWidget()
@@ -659,7 +711,7 @@ class FitPage(QtWidgets.QWidget):
         self.right_split.setStretchFactor(0, 3)
         self.right_split.setStretchFactor(1, 1)
         self.main_split = QtWidgets.QSplitter(Qt.Horizontal)
-        self.main_split.addWidget(scroll)
+        self.main_split.addWidget(left)
         self.main_split.addWidget(self.right_split)
         self.main_split.setStretchFactor(1, 1)
         lay = QtWidgets.QVBoxLayout(self)
@@ -697,9 +749,11 @@ class FitPage(QtWidgets.QWidget):
         pv.addWidget(box)
 
     def _build_irf_box(self, pv):
-        title = "Resolution function start values" if self.irf_mode else "Resolution function (Gaussians)"
-        box = QtWidgets.QGroupBox(title)
-        bl = QtWidgets.QVBoxLayout(box)
+        title = "Resolution function start values" if self.irf_mode else "Resolution function (header)"
+        box = self.irf_box = CollapsibleBox(title, self.settings, self.prefix + "irf_box",
+                                            expanded=self.irf_mode)
+        bl = QtWidgets.QVBoxLayout(box.body)
+        bl.setContentsMargins(4, 0, 4, 0)
         if self.irf_mode:
             row = QtWidgets.QHBoxLayout()
             row.addWidget(QtWidgets.QLabel("Gaussians:"))
@@ -1021,14 +1075,27 @@ class FitPage(QtWidgets.QWidget):
         else:
             text = "Start values (no header loaded)"
         self.irf_label.setText(text)
-        self._check_header_match()
+        warn = self._check_header_match()
+        n = self.irf_table.rowCount()
+        free = []
+        for c, name in ((1, "widths"), (3, "weights"), (5, "shifts")):
+            if any(self.irf_table.value(r, c) for r in range(n)):
+                free.append(name)
+        bad_sum = "⚠" in self.irf_sum.text()
+        summary = (f"{text}, {n} Gaussian{'s' if n != 1 else ''}"
+                   + (f", fit: {', '.join(free)}" if free else ""))
+        if warn:
+            summary += " – ⚠ header does not match the spectrum"
+        elif bad_sum:
+            summary += " – " + self.irf_sum.text().strip()
+        self.irf_box.set_summary(summary, warn=bool(warn or bad_sum))
         self._settings_changed()
 
     def _check_header_match(self):
         rf = self.header_rf
         if (self.irf_mode or self.spectrum is None or rf is None
                 or not self.irf_source.startswith("header")):
-            return
+            return []
         warn = []
         if not np.isclose(rf.energy, self.spectrum.energy):
             warn.append(f"energy {rf.energy:g} keV ≠ spectrum {self.spectrum.energy:g} keV")
@@ -1038,6 +1105,7 @@ class FitPage(QtWidgets.QWidget):
         if warn:
             self.irf_label.setText(self.irf_label.text() + "<br><span style='color:#d62728'>⚠ Header "
                                    + "; ".join(warn) + "</span>")
+        return warn
 
     # ------------------------------------------------------ fit settings
     def read_components(self):
@@ -1093,6 +1161,14 @@ class FitPage(QtWidgets.QWidget):
             fixed_t0=self.t0_value.value() if self.t0_fixed.isChecked() else None)
 
     def _settings_changed(self, *_):
+        if not hasattr(self, "cut_box"):          # still building the panel
+            return
+        try:
+            ranges = self.read_exclusions()
+            n = len(ranges)
+            self.cut_box.set_summary(f"{n} range{'s' if n != 1 else ''} active" if n else "none", warn=bool(n))
+        except ValueError:
+            self.cut_box.set_summary("⚠ check the ranges", warn=True)
         if self.spectrum is not None:
             start = fr.start_channel(self.spectrum.spect, self.start_frac.value())
             ps = self.spectrum.channel_width * 1000
@@ -1105,6 +1181,9 @@ class FitPage(QtWidgets.QWidget):
                 n_cut = sum(b - a + 1 for a, b in cuts)
                 self.cut_label.setText(f"{n_cut} channels cut" if cuts else "")
                 self.cut_label.setToolTip("\n".join(notes))
+                if cuts:
+                    self.cut_box.set_summary(f"{len(cuts)} range{'s' if len(cuts) != 1 else ''}, "
+                                             f"{n_cut} channels cut", warn=True)
             except ValueError:
                 self.cut_label.setText("⚠ check the ranges")
         self._keep_view = True
@@ -1896,8 +1975,7 @@ class SeriesPage(QtWidgets.QWidget):
         f.setBold(True)
         self.run_btn.setFont(f)
         self.run_btn.clicked.connect(self.run_fit)
-        pv.addWidget(self.run_btn)
-        row = QtWidgets.QHBoxLayout()
+        run_row = row = QtWidgets.QHBoxLayout()
         self.progress = QtWidgets.QProgressBar()
         self.progress.setFormat("%v / %m")
         row.addWidget(self.progress, 1)
@@ -1905,7 +1983,6 @@ class SeriesPage(QtWidgets.QWidget):
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self.cancel)
         row.addWidget(self.cancel_btn)
-        pv.addLayout(row)
         pv.addStretch(1)
 
         scroll = QtWidgets.QScrollArea()
@@ -1913,6 +1990,12 @@ class SeriesPage(QtWidgets.QWidget):
         scroll.setWidget(panel)
         scroll.setMinimumWidth(430)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        left = QtWidgets.QWidget()
+        ll = QtWidgets.QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 4)
+        ll.addWidget(scroll, 1)
+        ll.addWidget(self.run_btn)
+        ll.addLayout(run_row)
 
         right = QtWidgets.QSplitter(Qt.Vertical)
         tw = QtWidgets.QWidget()
@@ -1943,7 +2026,7 @@ class SeriesPage(QtWidgets.QWidget):
         right.setSizes([450, 400])
 
         split = QtWidgets.QSplitter(Qt.Horizontal)
-        split.addWidget(scroll)
+        split.addWidget(left)
         split.addWidget(right)
         split.setStretchFactor(1, 1)
         split.setSizes([440, 1000])
