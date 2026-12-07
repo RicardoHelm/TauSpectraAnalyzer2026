@@ -5,6 +5,9 @@ Created when a spectrum is loaded for the first time. Every fit (also series fit
 and failed fits) appends one entry: date, kind of fit, the start parameters and the
 results, readable as text. Each entry also holds its settings as one JSON line
 ("settings-json: {...}") so the last used settings can be loaded again.
+Entries of a series fit are marked "SERIES FIT" and carry a "series:" block (series
+id = start time, position in the series, folders, where the settings came from);
+the same information is in the JSON line under "series".
 No Qt in here.
 """
 
@@ -96,6 +99,29 @@ def last_settings(spectrum_path: str, mode: str):
     return found
 
 
+def series_info(started: str, index: int, total: int, settings_from: str,
+                spectra_folder: str = "", header_folder: str = "", files=None, extra: str = "") -> dict:
+    """The 'series' entry of a settings dict: marks a fit as part of a series."""
+    return {"started": started, "index": index, "total": total, "settings_from": settings_from,
+            "spectra_folder": spectra_folder, "header_folder": header_folder,
+            "files": list(files or []), "extra": extra}
+
+
+def _series_lines(s: dict) -> list:
+    out = [f"series started: {s['started']}   (series id; all spectra of this series have it)",
+           f"spectrum {s['index']} of {s['total']} (in order of energy)",
+           f"fit settings from: {s['settings_from']}"]
+    if s.get("spectra_folder"):
+        out.append(f"spectra folder: {s['spectra_folder']}")
+    if s.get("files"):
+        out.append(f"spectra of the series: {', '.join(s['files'])}")
+    if s.get("header_folder"):
+        out.append(f"header folder: {s['header_folder']}")
+    if s.get("extra"):
+        out.append(s["extra"])
+    return out
+
+
 # ---------------------------------------------------------------- entries
 def _start_lines(d: dict, spectrum) -> list:
     out = []
@@ -151,8 +177,15 @@ def append_entry(spectrum_path: str, spectrum, settings: dict, fit=None, error: 
                  note: str = "") -> str:
     """Append one fit entry and return its text."""
     kind = KIND_TEXT.get(settings["mode"], settings["mode"])
+    series = settings.get("series")
+    if series:
+        kind += f"  –  SERIES FIT ({series['index']} of {series['total']})"
     lines = ["", ENTRY_LINE, f"{datetime.now():%Y-%m-%d %H:%M:%S}  {kind}" + (f"  ({note})" if note else ""),
-             ENTRY_LINE, "start parameters:"]
+             ENTRY_LINE]
+    if series:
+        lines.append("series:")
+        lines += ["  " + x for x in _series_lines(series)]
+    lines.append("start parameters:")
     lines += ["  " + x for x in _start_lines(settings, spectrum)]
     if fit is not None:
         lines.append("results:")

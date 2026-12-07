@@ -231,7 +231,15 @@ for x in rows:
     assert abs(x["fit"].result_lifetimes[0] - 180) < 15, x["fit"].result_lifetimes
 for p in ref_files:
     assert entries(p) == before[p] + 1
-    assert "series, own settings" in fitlog.read_log(p)
+    log = fitlog.read_log(p)
+    assert "SERIES FIT (" in log and "fit settings from: own series settings" in log, log[-1500:]
+    ser_d = fitlog.last_settings(p, "sample")["series"]
+    assert ser_d["total"] == 3 and ser_d["settings_from"].startswith("own") and ser_d["header_folder"] == HDR
+# all spectra of one series share the series id
+assert len({fitlog.last_settings(p, "sample")["series"]["started"] for p in ref_files}) == 1
+irf_log = fitlog.read_log(ref6)
+assert "resolution function fit  –  SERIES FIT (2 of 3)" in irf_log, irf_log[-2500:]
+assert "fit settings from: Resolution function tab (set up with reference_6.00keV.asc)" in irf_log
 print(ta.fr.sample_series_table(rows))
 ser.save_settings()
 st = QtCore.QSettings(ta.SETTINGS_KEY, ta.SETTINGS_KEY)

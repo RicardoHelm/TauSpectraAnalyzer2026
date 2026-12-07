@@ -20,6 +20,7 @@ import json
 import os
 import re
 import sys
+from datetime import datetime
 
 import numpy as np
 from PyQt5 import QtCore, QtGui, QtWidgets
@@ -1441,6 +1442,9 @@ class FitPage(QtWidgets.QWidget):
                            template=template, chain=self.chain_cb.isChecked())
 
     def _start_series(self, func, paths, result_dir, **kwargs):
+        self._series_started = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
+        self._series_template = os.path.basename(self.spectrum_path)
+        self._series_total = len(paths)
         lo, hi = int(self.bg_lo.value()), int(self.bg_hi.value())
         self.series_dialog = QtWidgets.QProgressDialog("Fitting…", "Cancel", 0, len(paths), self)
         self.series_dialog.setWindowTitle("Resolution function series" if self.irf_mode else "Spectrum series")
@@ -1462,14 +1466,20 @@ class FitPage(QtWidgets.QWidget):
             ref = self.reference_dict() if self.irf_mode else None
         except ValueError:
             ref = None
-        for r in rows:
+        files = [r["file"] for r in rows]
+        for i, r in enumerate(rows, 1):
             self._log(f"=== {r['file']} ===\n" + r.get("log", ""))
             if "request" not in r:
                 continue
             header = "" if self.irf_mode else r.get("header", "")
             d = fitlog.settings_dict(mode, r["request"], header, r.get("bg_range"), ref)
-            note = "series" + (f", header written: {os.path.basename(r['header'])}"
-                               if self.irf_mode and "fit" in r else "")
+            d["series"] = fitlog.series_info(
+                self._series_started, i, self._series_total,
+                f"Resolution function tab (set up with {self._series_template})",
+                spectra_folder=os.path.dirname(r["path"]), header_folder=out_dir, files=files,
+                extra="start values chained from the previous energy" if self.chain_cb.isChecked()
+                else "same start values for every energy")
+            note = f"header written: {os.path.basename(r['header'])}" if "fit" in r else ""
             self._write_log(r["path"], r["spectrum"], d, fit=r.get("fit"), error=r.get("error", ""),
                             note=note, ensure=True)
         if self.irf_mode and any("fit" in r for r in rows):
@@ -2436,7 +2446,11 @@ class SeriesPage(QtWidgets.QWidget):
         self.progress.setValue(0)
         self.run_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
-        self._source_note = "series, own settings" if self.src_own.isChecked() else "series"
+        self._series_started = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
+        self._series_total = len(sel)
+        self._series_from = ("own series settings (Series tab)" if self.src_own.isChecked() else
+                             f"Spectrum analysis tab (set up with {os.path.basename(p.spectrum_path)})")
+        self._series_dirs = (self.spec_dir.text().strip(), folder)
         self.series_worker = SeriesWorker(
             fr.sample_series, paths=[e["path"] for e in sel], template=template,
             template_peak=peak, header_folder=folder, bg_range=bg_range, irf_free=irf_free)
@@ -2460,15 +2474,21 @@ class SeriesPage(QtWidgets.QWidget):
         self.rows = rows
         p = self.win.sample
         by_path = {e["path"]: e for e in self.entries}
-        for r in rows:
+        files = [r["file"] for r in rows]
+        cancelled = self.series_worker.cancel and len(rows) < self._series_total
+        for i, r in enumerate(rows, 1):
             p._log(f"=== series: {r['file']} ===\n" + r.get("log", ""))
             e = by_path.get(r["path"])
             if e is not None:
                 e["result_status"] = (f"χ² = {r['chi2']:.3f}" if "fit" in r else "FAILED: " + r.get("error", ""))
             if "request" in r:
                 d = fitlog.settings_dict("sample", r["request"], r.get("header", ""), r.get("bg_range"))
+                d["series"] = fitlog.series_info(
+                    self._series_started, i, self._series_total, self._series_from,
+                    spectra_folder=self._series_dirs[0], header_folder=self._series_dirs[1], files=files,
+                    extra="series cancelled after this spectrum" if cancelled and i == len(rows) else "")
                 p._write_log(r["path"], r["spectrum"], d, fit=r.get("fit"), error=r.get("error", ""),
-                             note=self._source_note, ensure=True)
+                             ensure=True)
         self.fill_table(rows)
         draw_lifetime_series(self.figure, rows)
         self.canvas.draw_idle()

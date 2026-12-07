@@ -34,7 +34,9 @@ remembered. Saved plots look like the screen.
 
 Fit log: next to each spectrum, `<name>_fitlog.txt` is created when the spectrum is loaded for the
 first time. Every fit (single, series, failed) appends its start parameters and results. When a
-spectrum with a fit log is loaded again, the last fit settings are loaded from it.
+spectrum with a fit log is loaded again, the last fit settings are loaded from it. Entries from a series
+fit are marked "SERIES FIT (i of n)" and list the series start time (series id), the spectra
+and header folders and where the settings came from (Spectrum analysis tab or own series settings).
 
 ## Layout
 
