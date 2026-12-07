@@ -33,7 +33,11 @@ a header that does not match the spectrum are shown in orange even when folded. 
 stays visible below the settings.
 
 Series tab: choose the folder with the spectra (file filter, e.g. `*.asc`) and the header folder;
-the table lists every spectrum with its energy and matching header, tick the ones to fit. All are
+the table lists every spectrum with its energy and matching header, tick the ones to fit. Single
+spectra from any folder can be added ("Add spectra…" or drop files on the tab); they stay in the
+list when the folder is scanned again. The header file of single spectra can be chosen by hand
+("Set header for selected…", double-click the header cell or right-click); then no header folder
+is needed. Added spectra and hand-chosen headers are kept between sessions. All are
 fitted with the same settings, chosen in the tab: either those of the Spectrum analysis tab (set
 up there with one spectrum of the series) or own series settings (components, start fraction,
 stop channel / cut-outs / time zero relative to each spectrum's peak, background range or value,

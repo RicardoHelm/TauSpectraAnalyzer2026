@@ -305,6 +305,42 @@ s.load_spectrum(ser.entries[1]["path"])
 assert "Temperature: 295.15 K" in s.spec_info.text() and "Format: MePS" in s.spec_info.text()
 w.pages.setCurrentWidget(ser)
 
+# single spectra from different folders, header files chosen by hand, no header folder
+meps_path = ser.entries[0]["path"]
+ser.clear_list()
+assert not ser.entries and ser.spec_dir.text() == ""
+ser.header_dir.setText(os.path.join(WORK, "nope"))
+ser.add_files([ref_files[1], meps_path])
+ser.add_files([meps_path])                                 # no duplicates
+assert len(ser.entries) == 2 and "from 2 folders" in ser.table_info.text(), ser.table_info.text()
+assert all(e["header"] is None for e in ser.entries)
+for i, e in enumerate(ser.entries):
+    assert ser.set_header([i], ta.fr.find_header([HDR], e["energy"]))
+assert all(e["manual_header"] for e in ser.entries) and "(by hand)" in ser.table.item(0, 3).text()
+assert "2 set by hand" in ser.header_info.text(), ser.header_info.text()
+ser._check_all(True)
+ser.run_fit()
+wait(ser, series=True)
+assert not errors, errors
+assert len(ser.rows) == 2 and all("fit" in x for x in ser.rows), [x.get("error") for x in ser.rows]
+mlog = fitlog.read_log(meps_path)
+assert "spectra folders:" in mlog and "header files chosen by hand for 2 of 2 spectra" in mlog, mlog[-1500:]
+# kept between sessions
+import json
+assert os.path.normcase(os.path.abspath(meps_path)) in [
+    os.path.normcase(x) for x in json.loads(ser.settings.value("series/added_files"))]
+ser.spec_dir.setText(REF)                                  # scanning keeps the added MePS spectrum
+ser.filter_edit.setText("*.asc")
+ser.scan()
+assert len(ser.entries) == len(ref_files) + 1, len(ser.entries)
+assert ser.entries[[e["path"] for e in ser.entries].index(meps_path)]["manual_header"]
+ser.table.selectRow(0)
+ser.remove_selected()
+assert len(ser.entries) == len(ref_files)
+ser.reset_headers(range(len(ser.entries)))
+assert not ser.manual_headers
+w.grab().save(os.path.join(OUT, "9_series_single_files.png"))
+
 # missing header folder gives a message
 ser.header_dir.setText(os.path.join(WORK, "nope"))
 ser.update_headers()

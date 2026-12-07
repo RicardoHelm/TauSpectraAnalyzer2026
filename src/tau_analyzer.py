@@ -1943,6 +1943,9 @@ class SeriesPage(QtWidgets.QWidget):
         self.worker = None
         self.series_worker = None
         self.entries = []             # dicts: path, file, energy, header, error, row (result)
+        # spectra added one by one (any folder) and header files set by hand, kept between sessions
+        self.manual_headers = self._json_setting("series/manual_headers", {})
+        added = self._json_setting("series/added_files", [])
         self._build_ui()
         self.spec_dir.setText(str(self.settings.value("series/spectra_dir", "")))
         self.filter_edit.setText(str(self.settings.value("series/filter", "*.asc;*PALS*.dat")))
@@ -1958,6 +1961,15 @@ class SeriesPage(QtWidgets.QWidget):
         self._on_source()
         if self.spec_dir.text():
             self.scan()
+        if added:
+            self.add_files([p for p in added if os.path.isfile(p)], quiet=True)
+
+    def _json_setting(self, key, default):
+        try:
+            v = json.loads(str(self.settings.value(key, "")) or "null")
+        except ValueError:
+            v = None
+        return v if isinstance(v, type(default)) else default
 
     DEFAULT_OWN = {"components": [[150.0, False, None], [400.0, False, None], [2000.0, False, None]],
                    "start_fraction": 0.5, "stop_offset": 3000, "cut_out": [],
@@ -1977,7 +1989,7 @@ class SeriesPage(QtWidgets.QWidget):
         box = QtWidgets.QGroupBox("Spectra")
         gl = QtWidgets.QGridLayout(box)
         self.spec_dir = QtWidgets.QLineEdit()
-        self.spec_dir.setPlaceholderText("folder with the spectra of the series")
+        self.spec_dir.setPlaceholderText("folder with the spectra of the series (optional)")
         self.spec_dir.editingFinished.connect(self.scan)
         gl.addWidget(QtWidgets.QLabel("Folder:"), 0, 0)
         gl.addWidget(self.spec_dir, 0, 1)
@@ -1998,6 +2010,18 @@ class SeriesPage(QtWidgets.QWidget):
             b.clicked.connect(slot)
             row.addWidget(b)
         gl.addLayout(row, 2, 0, 1, 3)
+        row = QtWidgets.QHBoxLayout()
+        for text, slot, tip in (
+                ("Add spectra…", self.add_files_dialog,
+                 "Add single spectra from any folder to the list (or drop files on this tab).\n"
+                 "They stay in the list when the folder is scanned again."),
+                ("Remove selected", self.remove_selected, "Remove the selected rows from the list"),
+                ("Clear list", self.clear_list, "Empty the list and the folder field")):
+            b = QtWidgets.QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        gl.addLayout(row, 3, 0, 1, 3)
         pv.addWidget(box)
 
         box = QtWidgets.QGroupBox("Header files")
@@ -2014,7 +2038,19 @@ class SeriesPage(QtWidgets.QWidget):
         b.clicked.connect(lambda: self._choose(self.header_dir, "Folder with the header files"))
         gl.addWidget(b, 0, 2)
         self.header_info = QtWidgets.QLabel()
+        self.header_info.setWordWrap(True)
         gl.addWidget(self.header_info, 1, 0, 1, 3)
+        row = QtWidgets.QHBoxLayout()
+        b = QtWidgets.QPushButton("Set header for selected…")
+        b.setToolTip("Choose the header file of the selected spectra yourself\n"
+                     "(also: double-click the header cell, or right-click in the list)")
+        b.clicked.connect(self.set_header_dialog)
+        row.addWidget(b)
+        b = QtWidgets.QPushButton("Header from folder")
+        b.setToolTip("The selected spectra get the header of their energy from the folder again")
+        b.clicked.connect(lambda: self.reset_headers(self._selected_rows()))
+        row.addWidget(b)
+        gl.addLayout(row, 2, 0, 1, 3)
         pv.addWidget(box)
 
         box = QtWidgets.QGroupBox("Fit settings")
@@ -2096,8 +2132,11 @@ class SeriesPage(QtWidgets.QWidget):
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.table.verticalHeader().setDefaultSectionSize(22)
-        self.table.setToolTip("Tick the spectra to fit. Double-click: open in the Spectrum analysis tab")
-        self.table.cellDoubleClicked.connect(lambda r, c: self.open_selected())
+        self.table.setToolTip("Tick the spectra to fit. Double-click: open in the Spectrum analysis tab;\n"
+                              "on the header cell: choose the header file. Right-click: more")
+        self.table.cellDoubleClicked.connect(self._on_double_click)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._table_menu)
         tl.addWidget(self.table)
         row = QtWidgets.QHBoxLayout()
         self.table_info = QtWidgets.QLabel()
@@ -2349,9 +2388,29 @@ class SeriesPage(QtWidgets.QWidget):
         super().showEvent(e)
 
     # -------------------------------------------------------------- spectra
+    @staticmethod
+    def _norm(path):
+        return os.path.normcase(os.path.abspath(path))
+
+    def _read_entry(self, path, added=False):
+        n = os.path.basename(path)
+        try:
+            spec, _ = fr.load_spectrum(path)
+            e = {"path": path, "file": n, "energy": spec.energy, "temperature": spec.temperature,
+                 "channel_width": spec.channel_width}
+        except fr.PlepsError as ex:
+            e = {"path": path, "file": n, "energy": np.nan, "error": f"not readable: {ex}"}
+        e["added"] = added
+        return e
+
+    def _sort_entries(self):
+        self.entries.sort(key=lambda x: (np.isnan(x["energy"]), x["energy"],
+                                         x.get("temperature") or 0, x["file"], x["path"]))
+
     def scan(self):
+        """Spectra of the folder (file patterns); spectra added one by one stay in the list."""
         folder = self.spec_dir.text().strip()
-        self.entries = []
+        found = []
         if os.path.isdir(folder):
             pats = [p.strip() for p in self.filter_edit.text().split(";") if p.strip()] or ["*"]
             names = sorted(n for n in os.listdir(folder)
@@ -2359,39 +2418,147 @@ class SeriesPage(QtWidgets.QWidget):
                            and any(fnmatch.fnmatch(n.lower(), p.lower()) for p in pats))
             QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
-                for n in names:
-                    path = os.path.join(folder, n)
-                    try:
-                        spec, _ = fr.load_spectrum(path)
-                        self.entries.append({"path": path, "file": n, "energy": spec.energy,
-                                             "temperature": spec.temperature,
-                                             "channel_width": spec.channel_width})
-                    except fr.PlepsError as e:
-                        self.entries.append({"path": path, "file": n, "energy": np.nan,
-                                             "error": f"not readable: {e}"})
+                found = [self._read_entry(os.path.join(folder, n)) for n in names]
             finally:
                 QtWidgets.QApplication.restoreOverrideCursor()
-            self.entries.sort(key=lambda x: (np.isnan(x["energy"]), x["energy"],
-                                             x.get("temperature") or 0, x["file"]))
+        if os.path.isdir(folder) or not folder:
             self.settings.setValue("series/spectra_dir", folder)
-            self._update_own_labels()
             self.settings.setValue("series/filter", self.filter_edit.text())
+        have = {self._norm(e["path"]) for e in found}
+        self.entries = found + [e for e in self.entries if e.get("added") and self._norm(e["path"]) not in have]
+        self._sort_entries()
+        self._update_own_labels()
         self.update_headers()
+
+    def add_files(self, paths, quiet=False):
+        """Add single spectra (any folder) to the list."""
+        have = {self._norm(e["path"]) for e in self.entries}
+        new = [p for p in dict.fromkeys(os.path.abspath(p) for p in paths) if self._norm(p) not in have]
+        QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.entries += [self._read_entry(p, added=True) for p in new]
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self._sort_entries()
+        self._save_list()
+        self._update_own_labels()
+        self.update_headers()
+        if not quiet:
+            self.status(f"Added {len(new)} spectr{'um' if len(new) == 1 else 'a'}"
+                        + (f" ({len(paths) - len(new)} already in the list)" if len(paths) > len(new) else ""))
+
+    def add_files_dialog(self):
+        start = str(self.settings.value("series/add_dir", "") or self.spec_dir.text())
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(self, "Add spectra to the series", start,
+                                                          SPECTRUM_FILTER)
+        if paths:
+            self.settings.setValue("series/add_dir", os.path.dirname(paths[0]))
+            self.add_files(paths)
+
+    def _selected_rows(self):
+        return sorted({i.row() for i in self.table.selectedIndexes()})
+
+    def remove_selected(self):
+        rows = set(self._selected_rows())
+        if not rows:
+            self.status("Select the rows to remove")
+            return
+        gone = [e for i, e in enumerate(self.entries) if i in rows]
+        self.entries = [e for i, e in enumerate(self.entries) if i not in rows]
+        for e in gone:
+            self.manual_headers.pop(e["path"], None)
+        self._save_list()
+        self.fill_table()
+        n_folder = sum(not e.get("added") for e in gone)
+        self.status(f"Removed {len(gone)} spectra"
+                    + (f" ({n_folder} from the folder come back with 'Scan again')" if n_folder else ""))
+
+    def clear_list(self):
+        self.entries = []
+        self.manual_headers = {}
+        self.spec_dir.clear()
+        self.settings.setValue("series/spectra_dir", "")
+        self._save_list()
+        self.update_headers()
+
+    def _save_list(self):
+        paths = {e["path"] for e in self.entries}
+        self.manual_headers = {k: v for k, v in self.manual_headers.items() if k in paths}
+        self.settings.setValue("series/added_files",
+                               json.dumps([e["path"] for e in self.entries if e.get("added")]))
+        self.settings.setValue("series/manual_headers", json.dumps(self.manual_headers))
+
+    # -------------------------------------------------------------- headers
+    def set_header(self, rows, header):
+        """Header file chosen by hand for the spectra in these rows."""
+        try:
+            fr.load_header(header)
+        except fr.PlepsError as e:
+            self._error("Header file", f"{os.path.basename(header)} cannot be read as header file:\n{e}")
+            return False
+        for i in rows:
+            self.manual_headers[self.entries[i]["path"]] = header
+        self._save_list()
+        self.update_headers()
+        return True
+
+    def reset_headers(self, rows):
+        for i in rows:
+            self.manual_headers.pop(self.entries[i]["path"], None)
+        self._save_list()
+        self.update_headers()
+
+    def set_header_dialog(self, rows=None):
+        rows = self._selected_rows() if rows is None else rows
+        if not rows:
+            self.status("Select the spectra (rows) first")
+            return
+        start = str(self.settings.value("series/manual_header_dir", "") or self.header_dir.text())
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, f"Header file for {len(rows)} spectr{'um' if len(rows) == 1 else 'a'}", start,
+            "Header files (*.dat *.txt);;All files (*)")
+        if path:
+            self.settings.setValue("series/manual_header_dir", os.path.dirname(path))
+            self.set_header(rows, path)
+
+    def _on_double_click(self, row, col):
+        if col == 3:
+            self.set_header_dialog([row])
+        else:
+            self.open_selected()
+
+    def _table_menu(self, pos):
+        rows = self._selected_rows()
+        if not rows:
+            return
+        m = QtWidgets.QMenu(self)
+        m.addAction("Open in the Spectrum analysis tab", self.open_selected)
+        m.addSeparator()
+        m.addAction("Set header file…", lambda: self.set_header_dialog(rows))
+        a = m.addAction("Header from folder (by energy)", lambda: self.reset_headers(rows))
+        a.setEnabled(any(self.entries[i]["path"] in self.manual_headers for i in rows))
+        m.addSeparator()
+        m.addAction("Remove from list", self.remove_selected)
+        m.exec_(self.table.viewport().mapToGlobal(pos))
 
     def update_headers(self):
         folder = self.header_dir.text().strip()
         self.settings.setValue("series/header_dir", folder)
         found = 0
         for e in self.entries:
-            e["header"] = (fr.find_header([folder], e["energy"])
-                           if os.path.isdir(folder) and np.isfinite(e["energy"]) else None)
+            e["manual_header"] = self.manual_headers.get(e["path"])
+            e["header"] = e["manual_header"] or (fr.find_header([folder], e["energy"])
+                                                 if os.path.isdir(folder) and np.isfinite(e["energy"]) else None)
             found += e["header"] is not None
-        if not os.path.isdir(folder):
-            self.header_info.setText("⚠ choose the header folder")
+        n_manual = sum(1 for e in self.entries if e["manual_header"])
+        manual = f" ({n_manual} set by hand)" if n_manual else ""
+        missing = sorted({f"{e['energy']:g}" for e in self.entries
+                          if e["header"] is None and np.isfinite(e["energy"])}, key=float)
+        if not os.path.isdir(folder) and missing:
+            self.header_info.setText(f"headers for {found} of {len(self.entries)} spectra{manual}<br>"
+                                     "⚠ choose the folder or set headers by hand")
         else:
-            missing = sorted({f"{e['energy']:g}" for e in self.entries
-                              if e["header"] is None and np.isfinite(e["energy"])}, key=float)
-            self.header_info.setText(f"headers for {found} of {len(self.entries)} spectra"
+            self.header_info.setText(f"headers for {found} of {len(self.entries)} spectra{manual}"
                                      + (f" – missing: {', '.join(missing)} keV" if missing else ""))
         self.fill_table()
 
@@ -2418,17 +2585,23 @@ class SeriesPage(QtWidgets.QWidget):
             if e.get("error"):
                 status = e["error"]
             elif e.get("header") is None:
-                status = "no header for this energy"
+                status = "no header for this energy (double-click the header cell to choose one)"
+            hdr = os.path.basename(e["header"]) if e.get("header") else "—"
+            if e.get("manual_header"):
+                hdr += "  (by hand)"
             cells = [e["file"], "" if np.isnan(e["energy"]) else f"{e['energy']:g}",
-                     f"{e['temperature']:g}" if e.get("temperature") is not None else "",
-                     os.path.basename(e["header"]) if e.get("header") else "—", status]
+                     f"{e['temperature']:g}" if e.get("temperature") is not None else "", hdr, status]
             cells += res_by_path.get(e["path"], e.get("result_cells", []))
             for j, c in enumerate(cells):
                 item = QtWidgets.QTableWidgetItem(c)
                 if j == 0:
+                    item.setToolTip(e["path"] + ("\n(added by hand)" if e.get("added") else ""))
                     item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
                     usable = not e.get("error", "").startswith("not readable") and e.get("header")
                     item.setCheckState(Qt.Checked if usable and e["path"] in checked else Qt.Unchecked)
+                if j == 3 and e.get("header"):
+                    item.setToolTip(e["header"] + ("\n(chosen by hand)" if e.get("manual_header") else
+                                                   "\n(from the header folder, by energy)"))
                 if j == 4 and (e.get("error") or e.get("header") is None):
                     item.setForeground(QtGui.QColor("#d62728"))
                     item.setToolTip(c)
@@ -2437,7 +2610,9 @@ class SeriesPage(QtWidgets.QWidget):
                 e["result_cells"] = res_by_path[e["path"]]
         t.resizeColumnsToContents()
         n_ok = sum(1 for e in self.entries if e.get("header") and not e.get("error"))
-        self.table_info.setText(f"{len(self.entries)} spectra, {n_ok} with header")
+        n_dirs = len({os.path.dirname(e["path"]) for e in self.entries})
+        self.table_info.setText(f"{len(self.entries)} spectra" + (f" from {n_dirs} folders" if n_dirs > 1 else "")
+                                + f", {n_ok} with header")
 
     def _check_all(self, on):
         for i in range(self.table.rowCount()):
@@ -2504,9 +2679,11 @@ class SeriesPage(QtWidgets.QWidget):
         folder = self.header_dir.text().strip()
         problems = []
         if not sel:
-            problems.append("Tick the spectra to fit.")
-        if not os.path.isdir(folder):
-            problems.append("Choose the header folder.")
+            if any(e.get("header") is None for e in self.entries):
+                problems.append("Spectra without header cannot be fitted: choose the header folder or\n"
+                                "set the header files by hand (double-click the header cell).")
+            else:
+                problems.append("Tick the spectra to fit.")
         template = None
         if self.src_own.isChecked():
             try:
@@ -2540,10 +2717,16 @@ class SeriesPage(QtWidgets.QWidget):
         self._series_total = len(sel)
         self._series_from = ("own series settings (Series tab)" if self.src_own.isChecked() else
                              f"Spectrum analysis tab (set up with {os.path.basename(p.spectrum_path)})")
-        self._series_dirs = (self.spec_dir.text().strip(), folder)
+        dirs = sorted({os.path.dirname(e["path"]) for e in sel})
+        by_hand = [e for e in sel if e.get("manual_header")]
+        self._series_dirs = ("; ".join(dirs), folder if len(by_hand) < len(sel) else "")
+        self._series_files = [os.path.basename(e["path"]) if len(dirs) == 1 else e["path"] for e in sel]
+        self._series_extra = (f"header files chosen by hand for {len(by_hand)} of {len(sel)} spectra"
+                              if by_hand else "")
         self.series_worker = SeriesWorker(
             fr.sample_series, paths=[e["path"] for e in sel], template=template,
-            template_peak=peak, header_folder=folder, bg_range=bg_range, irf_free=irf_free)
+            template_peak=peak, header_folder=folder if os.path.isdir(folder) else "", bg_range=bg_range,
+            irf_free=irf_free, headers={e["path"]: e["manual_header"] for e in by_hand})
         self.series_worker.progress.connect(self._on_progress)
         self.series_worker.done.connect(self._done)
         self.series_worker.start()
@@ -2564,7 +2747,9 @@ class SeriesPage(QtWidgets.QWidget):
         self.rows = rows
         p = self.win.sample
         by_path = {e["path"]: e for e in self.entries}
-        files = [r["file"] for r in rows]
+        order = {self._norm(r["path"]): i for i, r in enumerate(rows)}
+        files = sorted(self._series_files, key=lambda f: order.get(
+            self._norm(f if os.path.isabs(f) else os.path.join(self._series_dirs[0], f)), 1e9))
         cancelled = self.series_worker.cancel and len(rows) < self._series_total
         for i, r in enumerate(rows, 1):
             p._log(f"=== series: {r['file']} ===\n" + r.get("log", ""))
@@ -2576,7 +2761,8 @@ class SeriesPage(QtWidgets.QWidget):
                 d["series"] = fitlog.series_info(
                     self._series_started, i, self._series_total, self._series_from,
                     spectra_folder=self._series_dirs[0], header_folder=self._series_dirs[1], files=files,
-                    extra="series cancelled after this spectrum" if cancelled and i == len(rows) else "")
+                    extra="; ".join(x for x in (self._series_extra, "series cancelled after this spectrum"
+                                                if cancelled and i == len(rows) else "") if x))
                 p._write_log(r["path"], r["spectrum"], d, fit=r.get("fit"), error=r.get("error", ""),
                              ensure=True)
         self.fill_table(rows)
@@ -2611,15 +2797,20 @@ class SeriesPage(QtWidgets.QWidget):
         if not self._table_text():
             return
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Save table", os.path.join(self.spec_dir.text(), "series_results.txt"), "Text (*.txt)")
+            self, "Save table", os.path.join(self._out_dir(), "series_results.txt"), "Text (*.txt)")
         if path:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(self._table_text() + "\n")
             self.status(f"Saved {path}")
 
+    def _out_dir(self):
+        if os.path.isdir(self.spec_dir.text()):
+            return self.spec_dir.text()
+        return os.path.dirname(self.entries[0]["path"]) if self.entries else ""
+
     def save_plot(self):
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Save plot", os.path.join(self.spec_dir.text(), "series_results.pdf"),
+            self, "Save plot", os.path.join(self._out_dir(), "series_results.pdf"),
             "PDF (*.pdf);;PNG (*.png);;SVG (*.svg)")
         if path:
             self.figure.savefig(path, dpi=200)
@@ -2628,9 +2819,12 @@ class SeriesPage(QtWidgets.QWidget):
     # ------------------------------------------------- FitPage interface
     def handle_drop(self, paths):
         folders = [x for x in paths if os.path.isdir(x)]
+        files = [x for x in paths if os.path.isfile(x)]
         if folders:
             self.spec_dir.setText(folders[0])
             self.scan()
+        if files:
+            self.add_files(files)
 
     def cancel_pick(self):
         return False

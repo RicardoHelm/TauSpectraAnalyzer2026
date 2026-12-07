@@ -441,13 +441,14 @@ def _shift_range(r, d):
 
 
 def sample_series(paths, template: FitRequest, template_peak: int, header_folder: str,
-                  bg_range=None, irf_free=None, progress=None, cancelled=lambda: False):
+                  bg_range=None, irf_free=None, progress=None, cancelled=lambda: False, headers=None):
     """Lifetime fit of several spectra with the same settings. Each spectrum gets the
     header of its energy from header_folder; the 'fit' marks of the IRF table are
     kept when the header has as many Gaussians. Stop channel and cut-out ranges keep
     their distance to the peak; the background is the mean of bg_range if given.
     irf_free ({"fwhms": bool, "amps": bool, "shifts": bool}) applies to all Gaussians
-    of every header instead of the template's marks.
+    of every header instead of the template's marks. headers ({path: header file})
+    gives the header of single spectra directly, the others come from header_folder.
     Returns a list of dicts (one per file) with the results or the error."""
     loaded, rows = [], []
     for p in paths:
@@ -466,9 +467,11 @@ def sample_series(paths, template: FitRequest, template_peak: int, header_folder
         row = {"file": os.path.basename(p), "path": p, "energy": energy, "spectrum": spec,
                "temperature": spec.temperature}
         try:
-            header = find_header([header_folder], energy)
+            header = (headers or {}).get(p) or (find_header([header_folder], energy)
+                                                 if header_folder else None)
             if header is None:
-                raise PlepsError(f"No header for {energy:g} keV in {header_folder}")
+                raise PlepsError(f"No header for {energy:g} keV" + (f" in {header_folder}" if header_folder
+                                                                   else " (no header folder given)"))
             rf, hlog = load_header(header)
             req = shifted_request(template, template_peak, spec, bg_range)
             same = len(rf.fwhms) == len(template.gaussians)

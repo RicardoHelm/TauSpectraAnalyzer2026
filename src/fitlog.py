@@ -115,7 +115,8 @@ def _series_lines(s: dict) -> list:
            f"spectrum {s['index']} of {s['total']} (in order of energy)",
            f"fit settings from: {s['settings_from']}"]
     if s.get("spectra_folder"):
-        out.append(f"spectra folder: {s['spectra_folder']}")
+        many = "; " in s["spectra_folder"]
+        out.append(f"spectra folder{'s' if many else ''}: {s['spectra_folder']}")
     if s.get("files"):
         out.append(f"spectra of the series: {', '.join(s['files'])}")
     if s.get("header_folder"):
