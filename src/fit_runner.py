@@ -81,6 +81,90 @@ def spectrum_format(path: str) -> str:
     return ""
 
 
+def fmt_energy(e) -> str:
+    """'11 keV', or 'unknown' (plain data files carry no energy)."""
+    return f"{e:g} keV" if e is not None and np.isfinite(e) else "unknown energy"
+
+
+def _via_pleps(path: str, name: str, channel_width_ns: float, energy, data_time_order, kind: str):
+    """Spectrum from data in time order: written as a temporary PLEPS file (reversed,
+    as pleps reverses it again) and read by the library, so it behaves like any
+    PLEPS spectrum. energy None -> NaN."""
+    text = ("[Probe]\n" f"Name= {name}\n" f"Kanalbreite= {float(channel_width_ns)}\n"
+            f"Eingestellter Wert= {float(energy or 0):.2f}\n" "[Daten]\n"
+            + "\n".join(str(v) for v in data_time_order[::-1]) + "\n")
+    fd, tmp = tempfile.mkstemp(suffix=".asc", prefix=kind + "_")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        spec, log = run_captured(pleps.spectrum, *_split(tmp))
+    finally:
+        os.remove(tmp)
+    folder, fname = os.path.split(os.path.abspath(path))
+    spec.file_name, spec.path = fname, folder + os.sep
+    if energy is None:
+        spec.energy = float("nan")
+    return spec, log
+
+
+@dataclass
+class PlainData:
+    """How to read files without PLEPS/MePS header ("plain data": only the counts).
+    Set by the GUI (Data -> Plain data files); used by load_spectrum for every file
+    of unknown format."""
+    enabled: bool = False
+    channel_width_ps: float = 0.0
+    energy: float = None          # keV; None: unknown (header file chosen by hand)
+    reverse: bool = False         # file holds the counts in reversed time order (like PLEPS)
+
+
+PLAIN = PlainData()
+
+
+class PlainDataNeeded(PlepsError):
+    """The file looks like plain data, but plain data reading is not set up."""
+
+
+def read_plain_numbers(path: str):
+    """Counts of a plain data file: one number per line; with several columns the last
+    one (e.g. "channel counts"); text lines (a header at the top) are skipped.
+    None if the file does not look like that."""
+    vals, text = [], 0
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.replace(";", " ").split()
+                if not parts:
+                    continue
+                try:
+                    vals.append(float(parts[-1]))
+                except ValueError:
+                    text += 1
+    except OSError:
+        return None
+    if len(vals) < 100 or text > max(50, 0.1 * len(vals)):
+        return None
+    return vals
+
+
+def _load_plain(path: str, plain: PlainData):
+    vals = read_plain_numbers(path)
+    if vals is None:
+        raise PlepsError(f"{os.path.basename(path)}: not a spectrum (no PLEPS/MePS header and not "
+                         "one number per line)")
+    data = [int(round(v)) for v in vals]
+    if plain.reverse:
+        data = data[::-1]
+    stem = os.path.splitext(os.path.basename(path))[0]
+    spec, log = _via_pleps(path, stem, plain.channel_width_ps / 1000.0, plain.energy, data, "plain")
+    spec.format = f"plain data (channel width {plain.channel_width_ps:g} ps set by hand)"
+    m = TEMP_RE.search(stem)
+    spec.temperature = float(m.group(1)) if m else None
+    return spec, (f"Plain data file {os.path.basename(path)}: {len(data)} channels, channel width "
+                  f"{plain.channel_width_ps:g} ps, {fmt_energy(plain.energy)}"
+                  + (", reversed" if plain.reverse else "") + "\n" + log)
+
+
 def _load_meps(path: str):
     """MePS spectrum: written as a temporary PLEPS file (data reversed, as pleps
     reverses it again) and read by the library, so it behaves like any PLEPS spectrum."""
@@ -95,26 +179,18 @@ def _load_meps(path: str):
     if not data:
         raise PlepsError(f"MePS spectrum {os.path.basename(path)}: no data below the header line")
     stem = os.path.splitext(os.path.basename(path))[0]
-    text = ("[Probe]\n" f"Name= {stem}\n" f"Kanalbreite= {float(m['cw'])}\n"
-            f"Eingestellter Wert= {float(m['energy']):.2f}\n" "[Daten]\n"
-            + "\n".join(str(v) for v in data[::-1]) + "\n")
-    fd, tmp = tempfile.mkstemp(suffix=".asc", prefix="meps_")
-    try:
-        with os.fdopen(fd, "w") as f:
-            f.write(text)
-        spec, log = run_captured(pleps.spectrum, *_split(tmp))
-    finally:
-        os.remove(tmp)
-    folder, name = os.path.split(os.path.abspath(path))
-    spec.file_name, spec.path = name, folder + os.sep
+    spec, log = _via_pleps(path, stem, float(m["cw"]), float(m["energy"]), data, "meps")
+    name = os.path.basename(path)
     spec.format = "MePS"
     spec.temperature = None if m["temp"].upper() == "NAN" else float(m["temp"])
     return spec, f"MePS spectrum {name}: {len(data)} channels, read as PLEPS spectrum\n" + log
 
 
-def load_spectrum(path: str):
-    """PLEPS (.asc) or MePS spectrum -> (pleps.spectrum, library output). The spectrum
-    gets .format ('PLEPS' or 'MePS') and .temperature (K, None if unknown)."""
+def load_spectrum(path: str, plain: PlainData = None):
+    """PLEPS (.asc), MePS or plain data spectrum -> (pleps.spectrum, library output).
+    The spectrum gets .format and .temperature (K, None if unknown). Files without
+    PLEPS/MePS header are read as plain data if plain (default: PLAIN) is enabled."""
+    plain = plain or PLAIN
     try:
         kind = spectrum_format(path)
     except OSError as e:
@@ -122,9 +198,15 @@ def load_spectrum(path: str):
     if kind == "meps":
         return _load_meps(path)
     if kind != "pleps":
+        looks_plain = read_plain_numbers(path) is not None
+        if looks_plain and plain.enabled and plain.channel_width_ps > 0:
+            return _load_plain(path, plain)
+        if looks_plain:
+            raise PlainDataNeeded(f"{os.path.basename(path)} has no PLEPS/MePS header, only numbers. To read "
+                                  "it as plain data, set the channel width (Data → Plain data files…).")
         raise PlepsError(f"{os.path.basename(path)}: unknown spectrum format. Expected a PLEPS file "
-                         "([Probe] ... [Daten]) or a MePS spectrum whose first line is\n"
-                         "Name_<E>keV_<T>K_<N>Mio_<channel width>ns")
+                         "([Probe] ... [Daten]), a MePS spectrum whose first line is\n"
+                         "Name_<E>keV_<T>K_<N>Mio_<channel width>ns, or plain data (one number per line)")
     spec, log = run_captured(pleps.spectrum, *_split(path))
     spec.format = "PLEPS"
     m = TEMP_RE.search(spec.name or "")
@@ -382,7 +464,7 @@ def irf_series(paths, template: FitRequest, template_peak: int, out_dir: str,
         except PlepsError as e:
             rows.append({"file": os.path.basename(p), "path": p, "energy": np.nan, "error": str(e),
                          "log": e.log})
-    loaded.sort(key=lambda x: x[0])
+    loaded.sort(key=lambda x: (not np.isfinite(x[0]), x[0]))
     start = [IrfGaussian(g.fwhm, g.weight, g.shift, dict(g.free)) for g in template.gaussians]
     for i, (energy, p, spec) in enumerate(loaded):
         if cancelled():
@@ -458,7 +540,7 @@ def sample_series(paths, template: FitRequest, template_peak: int, header_folder
         except PlepsError as e:
             rows.append({"file": os.path.basename(p), "path": p, "energy": np.nan, "error": str(e),
                          "log": e.log})
-    loaded.sort(key=lambda x: x[0])
+    loaded.sort(key=lambda x: (not np.isfinite(x[0]), x[0]))
     for i, (energy, p, spec) in enumerate(loaded):
         if cancelled():
             break
@@ -470,7 +552,7 @@ def sample_series(paths, template: FitRequest, template_peak: int, header_folder
             header = (headers or {}).get(p) or (find_header([header_folder], energy)
                                                  if header_folder else None)
             if header is None:
-                raise PlepsError(f"No header for {energy:g} keV" + (f" in {header_folder}" if header_folder
+                raise PlepsError(f"No header for {fmt_energy(energy)}" + (f" in {header_folder}" if header_folder
                                                                    else " (no header folder given)"))
             rf, hlog = load_header(header)
             req = shifted_request(template, template_peak, spec, bg_range)
@@ -504,7 +586,7 @@ def sample_series_table(rows):
     for r in rows:
         if "fit" in r:
             f = r["fit"]
-            cells = [r["file"], f"{r['energy']:g}", (f"{r['temperature']:g}" if r.get("temperature") is not None else ""), f"{f.chi2:.4f}",
+            cells = [r["file"], f"{r['energy']:g}".replace("nan", ""), (f"{r['temperature']:g}" if r.get("temperature") is not None else ""), f"{f.chi2:.4f}",
                      f"{f.result_mean_lifetime:.2f}",
                      f"{f.fit_err_mean_lifetime:.2f}"]
             for t, dt, I, dI in zip(f.result_lifetimes, f.fit_err_lt, f.result_intensities, f.fit_err_int):
@@ -512,7 +594,7 @@ def sample_series_table(rows):
             cells += [""] * (4 * (n - len(f.result_lifetimes)))
             cells += [f"{f.result_bg:.3f}", f"{f.result_t0:.2f}", r["header"]]
         else:
-            cells = ([r["file"], f"{r['energy']:g}", (f"{r['temperature']:g}" if r.get("temperature") is not None else "")]
+            cells = ([r["file"], f"{r['energy']:g}".replace("nan", ""), (f"{r['temperature']:g}" if r.get("temperature") is not None else "")]
                      + [""] * (3 + 4 * n + 2) + ["ERROR: " + r["error"]])
         lines.append(TAB.join(cells))
     return "\n".join(lines)

@@ -38,7 +38,7 @@ def ensure_log(spectrum_path: str, spectrum, app_name: str):
             return f.read(), False
     text = (f"Fit log of {os.path.basename(spectrum_path)}\n"
             f"created {datetime.now():%Y-%m-%d %H:%M:%S} by {app_name}\n"
-            f"sample: {spectrum.name}   energy: {spectrum.energy:g} keV   "
+            f"sample: {spectrum.name}   energy: {fr.fmt_energy(spectrum.energy)}   "
             + (f"temperature: {spectrum.temperature:g} K   "
                if getattr(spectrum, "temperature", None) is not None else "")
             + f"format: {getattr(spectrum, 'format', 'PLEPS')}   "

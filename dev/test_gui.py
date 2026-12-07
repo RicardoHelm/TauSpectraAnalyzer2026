@@ -146,6 +146,33 @@ assert s.comp_table.rowCount() == 3
 assert "lifetime fit" in s.fitlog_view.toPlainText()
 print("last settings restored from", fitlog.log_path(spec_path))
 
+# fitting IRF widths with the fit start at 0.5 of the peak gives a warning
+s._set_gaussians([ta.fr.IrfGaussian(g.fwhm, g.weight, g.shift, {"fwhms": True, "amps": False, "shifts": False})
+                  for g in s.read_gaussians()], "header")
+assert "fit start" in s.irf_box.summary.text(), s.irf_box.summary.text()
+s.start_frac.setValue(0.01)
+assert "fit start" not in s.irf_box.summary.text()
+s.start_frac.setValue(0.5)
+s.load_spectrum(spec_path)                                 # back to the logged settings
+
+# plain data file (lab measurement: only counts), channel width set by hand, header by hand
+PLAIN_FILE = os.path.join(WORK, "lab_sample.txt")
+with open(PLAIN_FILE, "w") as f:
+    f.write("\n".join(str(int(v)) for v in s.spectrum.spect) + "\n")
+cw_ps = s.spectrum.channel_width * 1000
+w.plain_data_dialog = lambda name="": False                # dialog cancelled: nothing loaded
+s.load_spectrum(PLAIN_FILE)
+assert s.spectrum_path == spec_path
+ta.fr.PLAIN = ta.fr.PlainData(True, cw_ps)
+s.load_spectrum(PLAIN_FILE)
+assert s.spectrum_path == PLAIN_FILE and "unknown energy" in s.spec_info.text(), s.spec_info.text()
+s.load_header(os.path.join(DATA, "header11.00.dat"))
+s.run_fit()
+wait(s)
+assert not errors, errors
+assert "plain data" in fitlog.read_log(PLAIN_FILE) and "unknown energy" in fitlog.read_log(PLAIN_FILE)
+s.load_spectrum(spec_path)
+
 # ---------------- resolution function tab
 sample_frac = s.start_frac.value()
 w.pages.setCurrentWidget(r)
@@ -340,6 +367,21 @@ assert len(ser.entries) == len(ref_files)
 ser.reset_headers(range(len(ser.entries)))
 assert not ser.manual_headers
 w.grab().save(os.path.join(OUT, "9_series_single_files.png"))
+
+# plain data file in the series: header by hand
+ser.add_files([PLAIN_FILE])
+i = [e["path"] for e in ser.entries].index(os.path.abspath(PLAIN_FILE))
+assert ser.entries[i]["header"] is None and ser.table.item(i, 1).text() == ""
+assert ser.set_header([i], os.path.join(DATA, "header11.00.dat"))
+ser._check_all(False)
+ser.table.item(i, 0).setCheckState(QtCore.Qt.Checked)
+ser.run_fit()
+wait(ser, series=True)
+assert not errors, errors
+assert len(ser.rows) == 1 and "fit" in ser.rows[0], ser.rows[0].get("error")
+ser.table.selectRow([e["path"] for e in ser.entries].index(os.path.abspath(PLAIN_FILE)))
+ser.remove_selected()
+ta.fr.PLAIN = ta.fr.PlainData()
 
 # missing header folder gives a message
 ser.header_dir.setText(os.path.join(WORK, "nope"))

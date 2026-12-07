@@ -21,6 +21,15 @@ the .ico/.png used for the exe, the window and the taskbar.
 Spectrum formats: PLEPS (.asc) and MePS spectra (HZDR/ELBE, `*PALS*.dat`: one header line
 `Name_<E>keV_<T>K_<N>Mio_<channel width>ns`, then one count per line) are read directly, no
 conversion needed; the temperature is shown, logged and can be the x axis of a series.
+Plain data files (e.g. lab measurements with a 22Na source: only the counts, one per line, or
+"channel counts" columns; text lines at the top are skipped) are read with the channel width
+set by hand under Data → Plain data files… (also offered when such a file is opened); energy
+and reversed time order are optional. Without an energy the header file is chosen by hand.
+In a series folder, files that are no spectrum (e.g. MePS parameter files) are left out.
+
+Fitting IRF parameters needs the rising edge of the spectrum in the fit: with a fit start above
+0.05 of the peak a warning is shown (otherwise the fit can end in a wrong minimum, e.g. after a
+cut-out, with a shoulder left of the peak where no data constrain the model).
 
 Cut-out ranges: channel ranges (e.g. backscatter peaks) can be left out of the fit, typed in or
 picked in the plot; overlapping ranges are merged.

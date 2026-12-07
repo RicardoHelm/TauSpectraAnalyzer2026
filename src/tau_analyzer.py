@@ -100,6 +100,12 @@ COMPONENT_COLORS = ["#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#8c564b", "#e37
 
 DEFAULT_COMPONENTS = [fr.Component(150), fr.Component(400), fr.Component(1800)]
 DEFAULT_GAUSSIANS = [fr.IrfGaussian(250.0, 100.0, 0.0)]
+# Fitting IRF parameters needs the rising edge in the fit: above this start fraction the
+# fit easily runs into a wrong minimum (e.g. after a cut-out) and the model shows a
+# shoulder left of the peak, where no data constrain it.
+IRF_FIT_MAX_START = 0.05
+IRF_START_WARNING = (f"fitting the IRF needs the rising edge: set the fit start to "
+                     f"≤ {IRF_FIT_MAX_START:g} of the peak")
 # reference samples for the resolution function fit: name -> (lifetimes ps, intensities % or None)
 DEFAULT_REFERENCES = {"YSZ (178, 380 ps)": ([178.0, 380.0], None)}
 
@@ -534,6 +540,8 @@ class FitPage(QtWidgets.QWidget):
                                    + ("\nFor the resolution function keep it low, so the rising\n"
                                       "edge (which shows the resolution best) is in the fit."
                                       if self.irf_mode else ""))
+        self.start_frac.valueChanged.connect(lambda *_: hasattr(self, "irf_sum") and
+                                             self._on_irf_edited(edited=False))
         self.start_ch_label = QtWidgets.QLabel()
         fl.addWidget(QtWidgets.QLabel("Start at fraction of peak:"), 0, 0)
         fl.addWidget(self.start_frac, 0, 1)
@@ -1005,11 +1013,17 @@ class FitPage(QtWidgets.QWidget):
 
     def load_spectrum(self, path):
         try:
-            spec, log = fr.load_spectrum(path)
+            try:
+                spec, log = fr.load_spectrum(path)
+            except fr.PlainDataNeeded:
+                if not self.win.plain_data_dialog(os.path.basename(path)):
+                    return
+                spec, log = fr.load_spectrum(path)
         except fr.PlepsError as e:
             self._log(e.log)
             self._error("Open spectrum", f"Could not read {os.path.basename(path)}:\n{e}\n\n"
-                        "Expected a PLEPS file with [Probe], Kanalbreite=, Eingestellter Wert= and [Daten].")
+                        "Readable: PLEPS files ([Probe] … [Daten]), MePS spectra and plain data "
+                        "(Data → Plain data files…).")
             return
         self._log(log)
         self.spectrum, self.spectrum_path = spec, path
@@ -1017,7 +1031,7 @@ class FitPage(QtWidgets.QWidget):
         n = len(spec.spect)
         self.spec_info.setText(
             f"<b>{os.path.basename(path)}</b><br>Sample: {spec.name}<br>"
-            f"Energy: {spec.energy:g} keV &nbsp; "
+            f"Energy: {fr.fmt_energy(spec.energy)} &nbsp; "
             + (f"Temperature: {spec.temperature:g} K &nbsp; " if spec.temperature is not None else "")
             + f"Channel width: {spec.channel_width * 1000:g} ps<br>"
             f"Format: {spec.format} &nbsp; "
@@ -1127,13 +1141,19 @@ class FitPage(QtWidgets.QWidget):
             if any(self.irf_table.value(r, c) for r in range(n)):
                 free.append(name)
         bad_sum = "⚠" in self.irf_sum.text()
+        unstable = bool(free) and self.start_frac.value() > IRF_FIT_MAX_START
+        if unstable:
+            self.irf_label.setText(self.irf_label.text() + f"<br><span style='color:#e8803a'>⚠ "
+                                   f"{IRF_START_WARNING}</span>")
         summary = (f"{text}, {n} Gaussian{'s' if n != 1 else ''}"
                    + (f", fit: {', '.join(free)}" if free else ""))
         if warn:
             summary += " – ⚠ header does not match the spectrum"
         elif bad_sum:
             summary += " – " + self.irf_sum.text().strip()
-        self.irf_box.set_summary(summary, warn=bool(warn or bad_sum))
+        elif unstable:
+            summary += f" – ⚠ fit start ≤ {IRF_FIT_MAX_START:g} needed"
+        self.irf_box.set_summary(summary, warn=bool(warn or bad_sum or unstable))
         self._settings_changed()
 
     def _check_header_match(self):
@@ -1142,7 +1162,7 @@ class FitPage(QtWidgets.QWidget):
                 or not self.irf_source.startswith("header")):
             return []
         warn = []
-        if not np.isclose(rf.energy, self.spectrum.energy):
+        if np.isfinite(self.spectrum.energy) and not np.isclose(rf.energy, self.spectrum.energy):
             warn.append(f"energy {rf.energy:g} keV ≠ spectrum {self.spectrum.energy:g} keV")
         if not np.isclose(rf.channel_width, self.spectrum.channel_width):
             warn.append(f"channel width {rf.channel_width * 1000:g} ps ≠ spectrum "
@@ -1821,7 +1841,7 @@ class FitPage(QtWidgets.QWidget):
         except ValueError:
             start, stop, excl = 0, n - 1, []
 
-        ax.plot(X(ch), y, ".", ms=2, color="#1f77b4", label=f"data: {spec.name} ({spec.energy:g} keV)")
+        ax.plot(X(ch), y, ".", ms=2, color="#1f77b4", label=f"data: {spec.name} ({fr.fmt_energy(spec.energy)})")
         ax.axvspan(X(start), X(stop), color="#2ca02c", alpha=0.07, lw=0, label="fit range")
         for xx in (start, stop):
             ax.axvline(X(xx), color="#2ca02c", lw=0.8, ls="--")
@@ -1948,7 +1968,9 @@ class SeriesPage(QtWidgets.QWidget):
         added = self._json_setting("series/added_files", [])
         self._build_ui()
         self.spec_dir.setText(str(self.settings.value("series/spectra_dir", "")))
-        self.filter_edit.setText(str(self.settings.value("series/filter", "*.asc;*PALS*.dat")))
+        flt = str(self.settings.value("series/filter", "*.asc;*PALS*.dat"))
+        # "*.asc" was the default before MePS spectra could be read
+        self.filter_edit.setText("*.asc;*PALS*.dat" if flt.strip() == "*.asc" else flt)
         self.header_dir.setText(str(self.settings.value("series/header_dir", "")
                                     or self.settings.value("header_dir", "")))
         own = self.settings.value("series/own_settings", "")
@@ -2265,10 +2287,22 @@ class SeriesPage(QtWidgets.QWidget):
             cb = QtWidgets.QCheckBox(text)
             cb.setToolTip(f"Fit the {text} of all Gaussians of each header (otherwise kept fixed)")
             self.own_irf[key] = cb
+            cb.toggled.connect(self._update_irf_warning)
             row.addWidget(cb)
         row.addStretch(1)
         lay.addLayout(row)
+        self.own_irf_warn = QtWidgets.QLabel()
+        self.own_irf_warn.setWordWrap(True)
+        self.own_irf_warn.setStyleSheet("color: #e8803a")
+        self.own_irf_warn.setVisible(False)
+        lay.addWidget(self.own_irf_warn)
+        self.own_start.valueChanged.connect(self._update_irf_warning)
         return w
+
+    def _update_irf_warning(self, *_):
+        on = any(cb.isChecked() for cb in self.own_irf.values()) and self.own_start.value() > IRF_FIT_MAX_START
+        self.own_irf_warn.setText("⚠ " + IRF_START_WARNING)
+        self.own_irf_warn.setVisible(on)
 
     def _on_source(self, *_):
         self.src_stack.setCurrentIndex(0 if self.src_analysis.isChecked() else 1)
@@ -2397,9 +2431,12 @@ class SeriesPage(QtWidgets.QWidget):
         try:
             spec, _ = fr.load_spectrum(path)
             e = {"path": path, "file": n, "energy": spec.energy, "temperature": spec.temperature,
-                 "channel_width": spec.channel_width}
+                 "channel_width": spec.channel_width, "format": spec.format}
+        except fr.PlainDataNeeded as ex:
+            e = {"path": path, "file": n, "energy": np.nan, "error": f"not readable: {ex}", "plain": True}
         except fr.PlepsError as ex:
-            e = {"path": path, "file": n, "energy": np.nan, "error": f"not readable: {ex}"}
+            e = {"path": path, "file": n, "energy": np.nan, "error": f"not readable: {ex}",
+                 "unknown": "unknown spectrum format" in str(ex) or "not a spectrum" in str(ex)}
         e["added"] = added
         return e
 
@@ -2421,6 +2458,9 @@ class SeriesPage(QtWidgets.QWidget):
                 found = [self._read_entry(os.path.join(folder, n)) for n in names]
             finally:
                 QtWidgets.QApplication.restoreOverrideCursor()
+            # files that are no spectrum at all (MePS parameter files, notes, …) are left out
+            self._skipped = sum(1 for e in found if e.get("unknown"))
+            found = [e for e in found if not e.get("unknown")]
         if os.path.isdir(folder) or not folder:
             self.settings.setValue("series/spectra_dir", folder)
             self.settings.setValue("series/filter", self.filter_edit.text())
@@ -2439,6 +2479,10 @@ class SeriesPage(QtWidgets.QWidget):
             self.entries += [self._read_entry(p, added=True) for p in new]
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
+        need = [e for e in self.entries if e.get("plain")]
+        if need and not quiet and self.win.plain_data_dialog(need[0]["file"]):
+            self.reread_plain()
+            return
         self._sort_entries()
         self._save_list()
         self._update_own_labels()
@@ -2446,6 +2490,14 @@ class SeriesPage(QtWidgets.QWidget):
         if not quiet:
             self.status(f"Added {len(new)} spectr{'um' if len(new) == 1 else 'a'}"
                         + (f" ({len(paths) - len(new)} already in the list)" if len(paths) > len(new) else ""))
+
+    def reread_plain(self):
+        """Plain data settings changed: read the plain data files of the list again."""
+        for i, e in enumerate(self.entries):
+            if e.get("plain") or str(e.get("format", "")).startswith("plain"):
+                self.entries[i] = self._read_entry(e["path"], e.get("added", False))
+        self._sort_entries()
+        self.update_headers()
 
     def add_files_dialog(self):
         start = str(self.settings.value("series/add_dir", "") or self.spec_dir.text())
@@ -2611,8 +2663,10 @@ class SeriesPage(QtWidgets.QWidget):
         t.resizeColumnsToContents()
         n_ok = sum(1 for e in self.entries if e.get("header") and not e.get("error"))
         n_dirs = len({os.path.dirname(e["path"]) for e in self.entries})
+        skipped = getattr(self, "_skipped", 0)
         self.table_info.setText(f"{len(self.entries)} spectra" + (f" from {n_dirs} folders" if n_dirs > 1 else "")
-                                + f", {n_ok} with header")
+                                + f", {n_ok} with header"
+                                + (f" ({skipped} other files of the folder are no spectra)" if skipped else ""))
 
     def _check_all(self, on):
         for i in range(self.table.rowCount()):
@@ -2854,6 +2908,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.resize(1450, 900)
         self.setAcceptDrops(True)
         self.settings = QtCore.QSettings(SETTINGS_KEY, SETTINGS_KEY)
+        self._load_plain_settings()
         self.statusBar()
         self.pages = QtWidgets.QTabWidget()
         self.sample = FitPage(self, "sample")
@@ -2877,6 +2932,10 @@ class MainWindow(QtWidgets.QMainWindow):
         app = QtWidgets.QApplication.instance()
         self._light_style = app.style().objectName()
         self._light_palette = QtGui.QPalette(app.palette())
+        dm = self.menuBar().addMenu("&Data")
+        a = dm.addAction("Plain data files…")
+        a.setToolTip("How to read spectra without PLEPS/MePS header (only the counts)")
+        a.triggered.connect(lambda: self.plain_data_dialog())
         vm = self.menuBar().addMenu("&View")
         self.dark_action = vm.addAction("Dark mode")
         self.dark_action.setCheckable(True)
@@ -2888,6 +2947,73 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dark_action.setChecked(dark)
         if not dark:
             self.apply_theme(False)
+
+    def _load_plain_settings(self):
+        s = self.settings
+        e = str(s.value("plain/energy", ""))
+        fr.PLAIN = fr.PlainData(enabled=str(s.value("plain/enabled", "false")).lower() == "true",
+                                channel_width_ps=float(s.value("plain/channel_width_ps", 0) or 0),
+                                energy=float(e) if e else None,
+                                reverse=str(s.value("plain/reverse", "false")).lower() == "true")
+
+    def plain_data_dialog(self, file_name=""):
+        """Settings for spectra without PLEPS/MePS header. True if plain data reading is
+        set up afterwards (and the settings changed or were confirmed)."""
+        p = fr.PLAIN
+        d = QtWidgets.QDialog(self)
+        d.setWindowTitle("Plain data files")
+        lay = QtWidgets.QVBoxLayout(d)
+        info = QtWidgets.QLabel(
+            (f"<b>{file_name}</b> has no PLEPS or MePS header.<br><br>" if file_name else "")
+            + "Files without header are read as plain data: one number (counts) per line; with "
+              "several columns the last one is used, text lines at the top are skipped.<br>"
+              "The file does not tell the channel width, so give it here. Without an energy the header "
+              "file (resolution function) is chosen by hand: <i>Open header…</i> in the Spectrum analysis "
+              "tab, <i>Set header for selected…</i> in the Series tab.")
+        info.setWordWrap(True)
+        info.setMinimumWidth(460)
+        lay.addWidget(info)
+        on = QtWidgets.QCheckBox("Read files without header as plain data")
+        on.setChecked(p.enabled or bool(file_name))
+        lay.addWidget(on)
+        form = QtWidgets.QFormLayout()
+        cw = spin(0.001, 100000, p.channel_width_ps or 0, 4, 1, " ps")
+        cw.setSpecialValueText("—")
+        cw.setMinimum(0)
+        cw.setToolTip("Time per channel of the measurement (e.g. from the TAC/digitizer settings)")
+        form.addRow("Channel width:", cw)
+        en = spin(0, 1000, p.energy or 0, 2, 0.5, " keV")
+        en.setSpecialValueText("unknown")
+        en.setToolTip("Positron energy, if all plain data files have the same one (otherwise 'unknown').\n"
+                      "With an energy the header can also be found by energy in a header folder.")
+        form.addRow("Energy:", en)
+        lay.addLayout(form)
+        rev = QtWidgets.QCheckBox("Counts in reversed time order (the last number is the earliest time)")
+        rev.setChecked(p.reverse)
+        lay.addWidget(rev)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(d.accept)
+        bb.rejected.connect(d.reject)
+        lay.addWidget(bb)
+
+        def check():
+            if on.isChecked() and cw.value() <= 0:
+                QtWidgets.QMessageBox.warning(d, "Plain data files", "Enter the channel width.")
+                return
+            d.accept()
+        bb.accepted.disconnect()
+        bb.accepted.connect(check)
+        if d.exec_() != QtWidgets.QDialog.Accepted:
+            return False
+        fr.PLAIN = fr.PlainData(on.isChecked(), cw.value(), en.value() or None, rev.isChecked())
+        s = self.settings
+        s.setValue("plain/enabled", fr.PLAIN.enabled)
+        s.setValue("plain/channel_width_ps", fr.PLAIN.channel_width_ps)
+        s.setValue("plain/energy", "" if fr.PLAIN.energy is None else fr.PLAIN.energy)
+        s.setValue("plain/reverse", fr.PLAIN.reverse)
+        if not file_name and hasattr(self, "series"):
+            self.series.reread_plain()
+        return fr.PLAIN.enabled
 
     def apply_theme(self, dark):
         app = QtWidgets.QApplication.instance()
