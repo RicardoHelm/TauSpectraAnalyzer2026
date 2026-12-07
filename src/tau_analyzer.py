@@ -411,6 +411,36 @@ class NumTable(QtWidgets.QTableWidget):
         return v
 
 
+class PlotCanvas(FigureCanvasQTAgg):
+    """Canvas that hands wheel events with the Qt modifiers on. Reading them from Qt is
+    reliable without keyboard focus, and Shift+wheel still arrives when the system
+    turns it into a horizontal scroll."""
+    wheel = QtCore.pyqtSignal(float, float, float, object)   # x, y (display px), steps, modifiers
+
+    def wheelEvent(self, event):
+        d = event.angleDelta()
+        delta = d.y() or d.x()
+        if delta:
+            x, y = self.mouseEventCoords(event)
+            self.wheel.emit(x, y, delta / 120.0, event.modifiers())
+        event.accept()
+
+
+def zoom_axis(ax, which, center, factor):
+    """Zoom one axis of ax around center (data units) by factor (<1 zooms in);
+    log axes zoom in log space."""
+    lo, hi = ax.get_xlim() if which == "x" else ax.get_ylim()
+    log = (ax.get_xscale() if which == "x" else ax.get_yscale()) == "log"
+    if log:
+        if lo <= 0 or hi <= 0 or center <= 0:
+            return
+        lo, hi, center = np.log10(lo), np.log10(hi), np.log10(center)
+    nlo, nhi = center + (lo - center) * factor, center + (hi - center) * factor
+    if log:
+        nlo, nhi = 10 ** nlo, 10 ** nhi
+    (ax.set_xlim if which == "x" else ax.set_ylim)(nlo, nhi)
+
+
 class PlotToolbar(NavigationToolbar2QT):
     """Matplotlib toolbar whose Home button rescales to the current data."""
 
@@ -615,7 +645,11 @@ class FitPage(QtWidgets.QWidget):
         plv = QtWidgets.QVBoxLayout(plot_w)
         plv.setContentsMargins(0, 0, 0, 0)
         self.figure = Figure(figsize=(8, 6), layout="none")
-        self.canvas = FigureCanvasQTAgg(self.figure)
+        self.canvas = PlotCanvas(self.figure)
+        self.canvas.wheel.connect(self._on_wheel)
+        self.canvas.setToolTip("Mouse wheel: zoom around the cursor (Shift: x only, Ctrl: y only;\n"
+                               "over the residuals: x only). Home button: back to the full view.")
+        self._ax = self._axr = None
         self.canvas.mpl_connect("button_press_event", self._on_plot_click)
         self.canvas.mpl_connect("key_press_event", lambda e: e.key == "escape" and self.cancel_pick())
         self.toolbar = PlotToolbar(self.canvas, self, self._home)
@@ -1705,6 +1739,25 @@ class FitPage(QtWidgets.QWidget):
             return self.t0_value.value()
         return float(self.spectrum.peak_channel)
 
+    def _on_wheel(self, xd, yd, steps, mods):
+        """Wheel over the plot: zoom around the cursor. Shift: x only, Ctrl: y only.
+        Over the residual plot: x only (shared axis)."""
+        ax, axr = self._ax, self._axr
+        if ax is None:
+            return
+        factor = 0.85 ** steps                     # wheel up zooms in
+        if axr is not None and axr.bbox.contains(xd, yd):
+            zoom_axis(ax, "x", axr.transData.inverted().transform((xd, yd))[0], factor)
+        elif ax.bbox.contains(xd, yd):
+            xc, yc = ax.transData.inverted().transform((xd, yd))
+            if not mods & Qt.ControlModifier:
+                zoom_axis(ax, "x", xc, factor)
+            if not mods & Qt.ShiftModifier:
+                zoom_axis(ax, "y", yc, factor)
+        else:
+            return
+        self.canvas.draw_idle()
+
     def _home(self):
         self._keep_view = False
         self.redraw()
@@ -1718,8 +1771,9 @@ class FitPage(QtWidgets.QWidget):
         spec = self.spectrum
         if spec is None:
             ax = self.figure.add_subplot(111)
-            text = ("Open or drop the spectrum of the reference sample (.asc)" if self.irf_mode
-                    else "Open or drop a PLEPS spectrum (.asc)")
+            text = ("Open or drop the spectrum of the reference sample (PLEPS .asc or MePS .dat)"
+                    if self.irf_mode else "Open or drop a spectrum (PLEPS .asc or MePS .dat)")
+            self._ax = self._axr = None
             ax.text(0.5, 0.5, text, ha="center", va="center", transform=ax.transAxes, color="grey")
             ax.set_xticks([])
             ax.set_yticks([])
@@ -1812,14 +1866,17 @@ class FitPage(QtWidgets.QWidget):
             ax.set_ylim(old[1])
         else:
             if self.cb_fitrange.isChecked():
+                # the fit starts close to the peak; show at least 2 ns before the peak
                 margin = 0.05 * (stop - start)
-                ax.set_xlim(X(max(0, start - margin)), X(min(n - 1, stop + margin)))
+                left = min(start, spec.peak_channel - 2.0 / cw) - margin
+                ax.set_xlim(X(max(0, left)), X(min(n - 1, stop + margin)))
             else:
                 ax.set_xlim(X(0), X(n - 1))
             if self.cb_logy.isChecked():
                 pos = y[y > 0]
                 ax.set_ylim(max(0.5, 0.5 * (pos.min() if pos.size else 1)), 2 * y.max())
         self._drawn_xmode = self.x_combo.currentIndex()
+        self._ax, self._axr = ax, axr
         self.figure.subplots_adjust(left=0.08, right=0.98, top=0.98, bottom=0.08)
         self.canvas.draw_idle()
 

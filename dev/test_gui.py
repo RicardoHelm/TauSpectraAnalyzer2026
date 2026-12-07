@@ -99,6 +99,22 @@ wait(s)
 assert not errors, errors
 assert not ((s.fit.channels >= 3000) & (s.fit.channels <= 3150)).any(), "cut-out not applied"
 shot(s, "2_fit_cut_out")
+# automatic view shows at least 2 ns before the peak (time axis: t0 near 0)
+ax = s._ax
+assert ax.get_xlim()[0] <= -1.9, ax.get_xlim()
+# mouse wheel: Shift zooms x only, Ctrl y only, over the residuals x only
+x0, y0 = ax.get_xlim(), ax.get_ylim()
+cx, cy = ax.transAxes.transform((0.5, 0.5))
+s._on_wheel(cx, cy, 2, QtCore.Qt.ShiftModifier)
+assert ax.get_ylim() == y0 and (ax.get_xlim()[1] - ax.get_xlim()[0]) < 0.8 * (x0[1] - x0[0])
+x1 = ax.get_xlim()
+s._on_wheel(cx, cy, -1, QtCore.Qt.ControlModifier)
+assert ax.get_xlim() == x1 and ax.get_ylim() != y0
+s._on_wheel(*s._axr.transAxes.transform((0.5, 0.5)), 1, QtCore.Qt.NoModifier)
+assert ax.get_xlim() != x1
+s._home()
+assert s._ax.get_xlim()[0] <= -1.9
+
 # collapsed boxes keep a summary; the fit button stays outside the scroll area
 assert not s.cut_box.is_expanded() and not s.irf_box.is_expanded() and r.irf_box.is_expanded()
 assert "151 channels cut" in s.cut_box.summary.text(), s.cut_box.summary.text()

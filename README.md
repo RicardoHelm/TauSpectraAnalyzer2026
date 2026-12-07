@@ -20,6 +20,9 @@ conversion needed; the temperature is shown, logged and can be the x axis of a s
 Cut-out ranges: channel ranges (e.g. backscatter peaks) can be left out of the fit, typed in or
 picked in the plot; overlapping ranges are merged.
 
+Plot: mouse wheel zooms around the cursor (Shift: x only, Ctrl: y only, over the residuals: x
+only); the Home button returns to the automatic view, which shows at least 2 ns before the peak.
+
 The cut-out and header boxes fold up to one summary line (click the title); active cut-outs and
 a header that does not match the spectrum are shown in orange even when folded. The fit button
 stays visible below the settings.
