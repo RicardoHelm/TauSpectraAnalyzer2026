@@ -36,7 +36,7 @@ import fitlog
 
 APP_NAME = "Tau Spectra Analyzer"
 SETTINGS_KEY = "TauSpectraAnalyzer"
-SPECTRUM_FILTER = "PLEPS spectra (*.asc *.dat);;All files (*)"
+SPECTRUM_FILTER = "Spectra: PLEPS, MePS (*.asc *.dat);;All files (*)"
 HEADER_FILTER = "Header files (header*.dat *.dat);;All files (*)"
 MPL_THEMES = {
     False: dict(fig="#ffffff", ax="#ffffff", fg="#000000", grid="#b0b0b0", legend="#ffffff", edge="#cccccc"),
@@ -164,16 +164,17 @@ class SeriesWorker(QtCore.QThread):
         self.done.emit(rows)
 
 
-def draw_lifetime_series(fig, rows):
-    """Lifetimes (with mean lifetime) and intensities versus energy of fitted series rows."""
+def draw_lifetime_series(fig, rows, x="energy"):
+    """Lifetimes (with mean lifetime) and intensities of fitted series rows versus
+    energy (x="energy") or temperature (x="temperature")."""
     fig.clear()
-    ok = sorted((r for r in rows if "fit" in r), key=lambda r: r["energy"])
+    ok = sorted((r for r in rows if "fit" in r and r.get(x) is not None), key=lambda r: r[x])
     ax1, ax2 = fig.add_subplot(121), fig.add_subplot(122)
     if ok:
         n = max(len(r["fit"].result_lifetimes) for r in ok)
         for j in range(n):
             sel = [r for r in ok if len(r["fit"].result_lifetimes) > j]
-            e = [r["energy"] for r in sel]
+            e = [r[x] for r in sel]
             color = COMPONENT_COLORS[j % len(COMPONENT_COLORS)]
             ax1.errorbar(e, [r["fit"].result_lifetimes[j] for r in sel],
                          [r["fit"].fit_err_lt[j] for r in sel], fmt="o-", ms=4, color=color,
@@ -181,7 +182,7 @@ def draw_lifetime_series(fig, rows):
             ax2.errorbar(e, [r["fit"].result_intensities[j] for r in sel],
                          [r["fit"].fit_err_int[j] for r in sel], fmt="o-", ms=4, color=color,
                          label=f"I{j + 1}")
-        ax1.errorbar([r["energy"] for r in ok], [r["fit"].result_mean_lifetime for r in ok],
+        ax1.errorbar([r[x] for r in ok], [r["fit"].result_mean_lifetime for r in ok],
                      [r["fit"].fit_err_mean_lifetime for r in ok], fmt="s--", ms=4, color=fg(),
                      label="τ mean")
         ax1.set_yscale("log")
@@ -190,7 +191,7 @@ def draw_lifetime_series(fig, rows):
     ax1.set_ylabel("lifetime (ps)")
     ax2.set_ylabel("intensity (%)")
     for ax in (ax1, ax2):
-        ax.set_xlabel("energy (keV)")
+        ax.set_xlabel("temperature (K)" if x == "temperature" else "energy (keV)")
         ax.grid(alpha=0.3)
 
 
@@ -978,7 +979,10 @@ class FitPage(QtWidgets.QWidget):
         n = len(spec.spect)
         self.spec_info.setText(
             f"<b>{os.path.basename(path)}</b><br>Sample: {spec.name}<br>"
-            f"Energy: {spec.energy:g} keV &nbsp; Channel width: {spec.channel_width * 1000:g} ps<br>"
+            f"Energy: {spec.energy:g} keV &nbsp; "
+            + (f"Temperature: {spec.temperature:g} K &nbsp; " if spec.temperature is not None else "")
+            + f"Channel width: {spec.channel_width * 1000:g} ps<br>"
+            f"Format: {spec.format} &nbsp; "
             f"Channels: {n} &nbsp; Peak: {spec.peak_channel} &nbsp; Counts: {int(np.sum(spec.spect)):,}")
         self.win.update_title()
         # sensible defaults for this spectrum
@@ -993,7 +997,9 @@ class FitPage(QtWidgets.QWidget):
                 tau_max = 400.0
             self.stop_ch.setValue(min(n - 1, spec.peak_channel + int(10 * tau_max / (spec.channel_width * 1000))))
         elif not self.stop_ch.value() or self.stop_ch.value() <= spec.peak_channel or self.stop_ch.value() >= n:
-            self.stop_ch.setValue(min(n - 1, spec.peak_channel + int(0.6 * (n - spec.peak_channel))))
+            # 60 % of the range after the peak, at most 20 ns (MePS spectra have ~200000 channels)
+            after = min(0.6 * (n - spec.peak_channel), 20.0 / spec.channel_width)
+            self.stop_ch.setValue(min(n - 1, spec.peak_channel + int(after)))
         if self.bg_hi.value() <= self.bg_lo.value() or self.bg_hi.value() >= n:
             # the last quarter of the spectrum, usually flat background
             self.bg_lo.setValue(int(0.75 * n))
@@ -1855,7 +1861,7 @@ class SeriesPage(QtWidgets.QWidget):
     and time zero relative to the peak). The header of each energy comes from a header
     folder."""
 
-    BASE_COLS = ["file", "E (keV)", "header", "status"]
+    BASE_COLS = ["file", "E (keV)", "T (K)", "header", "status"]
 
     def __init__(self, window):
         super().__init__()
@@ -1867,7 +1873,7 @@ class SeriesPage(QtWidgets.QWidget):
         self.entries = []             # dicts: path, file, energy, header, error, row (result)
         self._build_ui()
         self.spec_dir.setText(str(self.settings.value("series/spectra_dir", "")))
-        self.filter_edit.setText(str(self.settings.value("series/filter", "*.asc")))
+        self.filter_edit.setText(str(self.settings.value("series/filter", "*.asc;*PALS*.dat")))
         self.header_dir.setText(str(self.settings.value("series/header_dir", "")
                                     or self.settings.value("header_dir", "")))
         own = self.settings.value("series/own_settings", "")
@@ -1906,8 +1912,10 @@ class SeriesPage(QtWidgets.QWidget):
         b = QtWidgets.QToolButton(text="…")
         b.clicked.connect(lambda: self._choose(self.spec_dir, "Folder with the spectra"))
         gl.addWidget(b, 0, 2)
-        self.filter_edit = QtWidgets.QLineEdit("*.asc")
-        self.filter_edit.setToolTip("File name patterns, separated by ';' (e.g. *.asc;pleps*.dat)")
+        self.filter_edit = QtWidgets.QLineEdit("*.asc;*PALS*.dat")
+        self.filter_edit.setToolTip("File name patterns, separated by ';'.\n"
+                                    "PLEPS spectra: *.asc   MePS spectra: *PALS*.dat\n"
+                                    "(the MePS folders also hold *Measurement_Parameter* and *PHS* files)")
         self.filter_edit.editingFinished.connect(self.scan)
         gl.addWidget(QtWidgets.QLabel("Files:"), 1, 0)
         gl.addWidget(self.filter_edit, 1, 1, 1, 2)
@@ -2022,6 +2030,13 @@ class SeriesPage(QtWidgets.QWidget):
         row = QtWidgets.QHBoxLayout()
         self.table_info = QtWidgets.QLabel()
         row.addWidget(self.table_info, 1)
+        row.addWidget(QtWidgets.QLabel("Plot versus:"))
+        self.x_combo = QtWidgets.QComboBox()
+        self.x_combo.addItem("energy", "energy")
+        self.x_combo.addItem("temperature", "temperature")
+        self.x_combo.setToolTip("x axis of the plots: energy series or temperature series")
+        self.x_combo.currentIndexChanged.connect(self.apply_theme)
+        row.addWidget(self.x_combo)
         for text, slot in (("Copy table", self.copy_table), ("Save table…", self.save_table),
                            ("Save plot…", self.save_plot)):
             b = QtWidgets.QPushButton(text)
@@ -2277,13 +2292,15 @@ class SeriesPage(QtWidgets.QWidget):
                     try:
                         spec, _ = fr.load_spectrum(path)
                         self.entries.append({"path": path, "file": n, "energy": spec.energy,
+                                             "temperature": spec.temperature,
                                              "channel_width": spec.channel_width})
                     except fr.PlepsError as e:
                         self.entries.append({"path": path, "file": n, "energy": np.nan,
                                              "error": f"not readable: {e}"})
             finally:
                 QtWidgets.QApplication.restoreOverrideCursor()
-            self.entries.sort(key=lambda x: (np.isnan(x["energy"]), x["energy"], x["file"]))
+            self.entries.sort(key=lambda x: (np.isnan(x["energy"]), x["energy"],
+                                             x.get("temperature") or 0, x["file"]))
             self.settings.setValue("series/spectra_dir", folder)
             self._update_own_labels()
             self.settings.setValue("series/filter", self.filter_edit.text())
@@ -2312,7 +2329,7 @@ class SeriesPage(QtWidgets.QWidget):
         if rows:
             text = fr.sample_series_table(rows).split("\n")
             head = text[0].split("\t")
-            keep = [i for i, h in enumerate(head) if h not in ("file", "E (keV)", "header / error")]
+            keep = [i for i, h in enumerate(head) if h not in ("file", "E (keV)", "T (K)", "header / error")]
             res_head = [head[i] for i in keep]
             for r, line in zip(rows, text[1:]):
                 cells = line.split("\t")
@@ -2331,6 +2348,7 @@ class SeriesPage(QtWidgets.QWidget):
             elif e.get("header") is None:
                 status = "no header for this energy"
             cells = [e["file"], "" if np.isnan(e["energy"]) else f"{e['energy']:g}",
+                     f"{e['temperature']:g}" if e.get("temperature") is not None else "",
                      os.path.basename(e["header"]) if e.get("header") else "—", status]
             cells += res_by_path.get(e["path"], e.get("result_cells", []))
             for j, c in enumerate(cells):
@@ -2339,7 +2357,7 @@ class SeriesPage(QtWidgets.QWidget):
                     item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
                     usable = not e.get("error", "").startswith("not readable") and e.get("header")
                     item.setCheckState(Qt.Checked if usable and e["path"] in checked else Qt.Unchecked)
-                if j == 3 and (e.get("error") or e.get("header") is None):
+                if j == 4 and (e.get("error") or e.get("header") is None):
                     item.setForeground(QtGui.QColor("#d62728"))
                     item.setToolTip(c)
                 t.setItem(i, j, item)
@@ -2490,7 +2508,13 @@ class SeriesPage(QtWidgets.QWidget):
                 p._write_log(r["path"], r["spectrum"], d, fit=r.get("fit"), error=r.get("error", ""),
                              ensure=True)
         self.fill_table(rows)
-        draw_lifetime_series(self.figure, rows)
+        temps = {r.get("temperature") for r in rows if "fit" in r}
+        energies = {r["energy"] for r in rows if "fit" in r}
+        if len(energies) == 1 and len(temps) > 1 and None not in temps:
+            self.x_combo.setCurrentIndex(1)                 # a temperature series
+        elif len(energies) > 1:
+            self.x_combo.setCurrentIndex(0)
+        draw_lifetime_series(self.figure, rows, self.x_combo.currentData())
         self.canvas.draw_idle()
         ok = sum("fit" in r for r in rows)
         self.status(f"Series done: {ok} of {len(rows)} spectra fitted"
@@ -2498,7 +2522,7 @@ class SeriesPage(QtWidgets.QWidget):
 
     def apply_theme(self):
         self.figure.set_facecolor(MPL_THEMES[_theme["dark"]]["fig"])
-        draw_lifetime_series(self.figure, getattr(self, "rows", []))
+        draw_lifetime_series(self.figure, getattr(self, "rows", []), self.x_combo.currentData())
         self.canvas.draw_idle()
 
     # --------------------------------------------------------------- output

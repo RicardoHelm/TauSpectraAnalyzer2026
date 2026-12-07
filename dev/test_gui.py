@@ -258,6 +258,37 @@ w.pages.setCurrentWidget(ser)
 ser.src_analysis.setChecked(True)
 assert ser.src_stack.currentIndex() == 0
 
+# MePS spectra (other beam system): a temperature series at 6 keV, read without conversion
+MEPS = os.path.join(WORK, "meps")
+os.makedirs(MEPS)
+data6 = ta.fr.load_spectrum(ref6)[0].spect                # time order
+for i, temp in enumerate((150.0, 295.15, 400.0), 1):
+    with open(os.path.join(MEPS, f"{i}_Ref_6.00keV_{temp:.2f}K_5.0Mio_PALS_01.12.26_1{i}.00.00.dat"), "w") as f:
+        f.write(f"{i}_Ref_6.00keV_{temp:.2f}K_5.0Mio_0.003ns\n" + "\n".join(str(int(v)) for v in data6) + "\n")
+    with open(os.path.join(MEPS, f"{i}_Ref_6.00keV_{temp:.2f}K_5.0Mio_Measurement_Parameter_01.12.26.dat"),
+              "w") as f:
+        f.write("Date                         01.12.26\n")
+ser.spec_dir.setText(MEPS)
+ser.filter_edit.setText("*.asc;*PALS*.dat")
+ser.header_dir.setText(HDR)
+ser.scan()
+assert len(ser.entries) == 3 and all(e["header"] for e in ser.entries), [e.get("error") for e in ser.entries]
+assert [ser.table.item(i, 2).text() for i in range(3)] == ["150", "295.15", "400"]
+ser.src_own.setChecked(True)                             # own series settings
+ser.run_fit()
+wait(ser, series=True)
+assert not errors, errors
+assert all("fit" in x for x in ser.rows), [x.get("error") for x in ser.rows]
+assert ser.x_combo.currentData() == "temperature"
+assert ser.figure.axes[0].get_xlabel() == "temperature (K)"
+mlog = fitlog.read_log(ser.entries[0]["path"])
+assert "temperature: 150 K" in mlog and "format: MePS" in mlog and "SERIES FIT (1 of 3)" in mlog
+print(ta.fr.sample_series_table(ser.rows))
+w.grab().save(os.path.join(OUT, "8_meps_temperature_series.png"))
+s.load_spectrum(ser.entries[1]["path"])
+assert "Temperature: 295.15 K" in s.spec_info.text() and "Format: MePS" in s.spec_info.text()
+w.pages.setCurrentWidget(ser)
+
 # missing header folder gives a message
 ser.header_dir.setText(os.path.join(WORK, "nope"))
 ser.update_headers()

@@ -1,7 +1,9 @@
 """
 Thin layer between the GUI and the pleps library (pleps.py, unchanged copy).
 
-- loads spectra / header files with the library and captures its console output
+- loads spectra / header files with the library and captures its console output;
+  besides PLEPS .asc files it reads MePS spectra (one header line
+  "Name_E keV_T K_N Mio_cw ns", then one count per line) without converting them on disk
 - turns the values entered in the GUI into pleps.fit_settings and runs pleps.fit
 No Qt in here, so it can be tested without the GUI (dev/test_fit.py).
 """
@@ -12,6 +14,7 @@ import contextlib
 import io
 import os
 import re
+import tempfile
 import warnings
 from dataclasses import dataclass, field
 
@@ -60,8 +63,73 @@ def _split(path: str):
     return name, folder + os.sep
 
 
+# MePS (HZDR/ELBE) header line, e.g. "1_MoS2-B1P1_0.50keV_295.15K_10.0Mio_0.003ns":
+# sample name (may contain "_"), energy, temperature, counts in millions, channel width
+MEPS_RE = re.compile(r"^(?P<name>.+)_(?P<energy>\d+(?:\.\d+)?)keV_(?P<temp>-?\d+(?:\.\d+)?|NAN)K_"
+                     r"(?P<counts>\d+(?:\.\d+)?)Mio_(?P<cw>\d+(?:\.\d+)?)ns\s*$", re.IGNORECASE)
+TEMP_RE = re.compile(r"_(\d+(?:\.\d+)?)K(?:_|$)")
+
+
+def spectrum_format(path: str) -> str:
+    """'pleps', 'meps' or '' (unknown), from the first lines of the file."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        head = [f.readline() for _ in range(6)]
+    if any(line.strip().startswith(("[Probe]", "[Daten]")) for line in head):
+        return "pleps"
+    if MEPS_RE.match(head[0].strip()):
+        return "meps"
+    return ""
+
+
+def _load_meps(path: str):
+    """MePS spectrum: written as a temporary PLEPS file (data reversed, as pleps
+    reverses it again) and read by the library, so it behaves like any PLEPS spectrum."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        first = f.readline().strip()
+        rest = f.read().split("\n")
+    m = MEPS_RE.match(first)
+    try:
+        data = [int(round(float(x.split()[0]))) for x in rest if x.strip()]
+    except ValueError as e:
+        raise PlepsError(f"MePS spectrum {os.path.basename(path)}: data must be one number per line ({e})")
+    if not data:
+        raise PlepsError(f"MePS spectrum {os.path.basename(path)}: no data below the header line")
+    stem = os.path.splitext(os.path.basename(path))[0]
+    text = ("[Probe]\n" f"Name= {stem}\n" f"Kanalbreite= {float(m['cw'])}\n"
+            f"Eingestellter Wert= {float(m['energy']):.2f}\n" "[Daten]\n"
+            + "\n".join(str(v) for v in data[::-1]) + "\n")
+    fd, tmp = tempfile.mkstemp(suffix=".asc", prefix="meps_")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        spec, log = run_captured(pleps.spectrum, *_split(tmp))
+    finally:
+        os.remove(tmp)
+    folder, name = os.path.split(os.path.abspath(path))
+    spec.file_name, spec.path = name, folder + os.sep
+    spec.format = "MePS"
+    spec.temperature = None if m["temp"].upper() == "NAN" else float(m["temp"])
+    return spec, f"MePS spectrum {name}: {len(data)} channels, read as PLEPS spectrum\n" + log
+
+
 def load_spectrum(path: str):
-    return run_captured(pleps.spectrum, *_split(path))
+    """PLEPS (.asc) or MePS spectrum -> (pleps.spectrum, library output). The spectrum
+    gets .format ('PLEPS' or 'MePS') and .temperature (K, None if unknown)."""
+    try:
+        kind = spectrum_format(path)
+    except OSError as e:
+        raise PlepsError(str(e))
+    if kind == "meps":
+        return _load_meps(path)
+    if kind != "pleps":
+        raise PlepsError(f"{os.path.basename(path)}: unknown spectrum format. Expected a PLEPS file "
+                         "([Probe] ... [Daten]) or a MePS spectrum whose first line is\n"
+                         "Name_<E>keV_<T>K_<N>Mio_<channel width>ns")
+    spec, log = run_captured(pleps.spectrum, *_split(path))
+    spec.format = "PLEPS"
+    m = TEMP_RE.search(spec.name or "")
+    spec.temperature = float(m.group(1)) if m else None
+    return spec, log
 
 
 def load_header(path: str):
@@ -321,7 +389,8 @@ def irf_series(paths, template: FitRequest, template_peak: int, out_dir: str,
             break
         if progress:
             progress(i, len(loaded), os.path.basename(p))
-        row = {"file": os.path.basename(p), "path": p, "energy": energy, "spectrum": spec}
+        row = {"file": os.path.basename(p), "path": p, "energy": energy, "spectrum": spec,
+               "temperature": spec.temperature}
         try:
             req = shifted_request(template, template_peak, spec, bg_range)
             req.gaussians = [IrfGaussian(g.fwhm, g.weight, g.shift, dict(g.free)) for g in start]
@@ -394,7 +463,8 @@ def sample_series(paths, template: FitRequest, template_peak: int, header_folder
             break
         if progress:
             progress(i, len(loaded), os.path.basename(p))
-        row = {"file": os.path.basename(p), "path": p, "energy": energy, "spectrum": spec}
+        row = {"file": os.path.basename(p), "path": p, "energy": energy, "spectrum": spec,
+               "temperature": spec.temperature}
         try:
             header = find_header([header_folder], energy)
             if header is None:
@@ -423,7 +493,7 @@ TAB = "\t"
 def sample_series_table(rows):
     """Tab-separated table of sample_series results."""
     n = max((len(r["fit"].result_lifetimes) for r in rows if "fit" in r), default=0)
-    head = ["file", "E (keV)", "chi2", "mean tau (ps)", "+/-"]
+    head = ["file", "E (keV)", "T (K)", "chi2", "mean tau (ps)", "+/-"]
     for i in range(1, n + 1):
         head += [f"tau{i} (ps)", "+/-", f"I{i} (%)", "+/-"]
     head += ["background", "t0 (ch)", "header / error"]
@@ -431,13 +501,15 @@ def sample_series_table(rows):
     for r in rows:
         if "fit" in r:
             f = r["fit"]
-            cells = [r["file"], f"{r['energy']:g}", f"{f.chi2:.4f}", f"{f.result_mean_lifetime:.2f}",
+            cells = [r["file"], f"{r['energy']:g}", (f"{r['temperature']:g}" if r.get("temperature") is not None else ""), f"{f.chi2:.4f}",
+                     f"{f.result_mean_lifetime:.2f}",
                      f"{f.fit_err_mean_lifetime:.2f}"]
             for t, dt, I, dI in zip(f.result_lifetimes, f.fit_err_lt, f.result_intensities, f.fit_err_int):
                 cells += [f"{t:.2f}", f"{dt:.2f}", f"{I:.3f}", f"{dI:.3f}"]
             cells += [""] * (4 * (n - len(f.result_lifetimes)))
             cells += [f"{f.result_bg:.3f}", f"{f.result_t0:.2f}", r["header"]]
         else:
-            cells = [r["file"], f"{r['energy']:g}"] + [""] * (3 + 4 * n + 2) + ["ERROR: " + r["error"]]
+            cells = ([r["file"], f"{r['energy']:g}", (f"{r['temperature']:g}" if r.get("temperature") is not None else "")]
+                     + [""] * (3 + 4 * n + 2) + ["ERROR: " + r["error"]])
         lines.append(TAB.join(cells))
     return "\n".join(lines)

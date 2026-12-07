@@ -13,6 +13,10 @@ or as a series over several reference spectra (e.g. all energies of a beam time)
 per energy and a table/plot of the widths versus energy. Sample spectra loaded afterwards pick
 up their header by energy.
 
+Spectrum formats: PLEPS (.asc) and MePS spectra (HZDR/ELBE, `*PALS*.dat`: one header line
+`Name_<E>keV_<T>K_<N>Mio_<channel width>ns`, then one count per line) are read directly, no
+conversion needed; the temperature is shown, logged and can be the x axis of a series.
+
 Cut-out ranges: channel ranges (e.g. backscatter peaks) can be left out of the fit, typed in or
 picked in the plot; overlapping ranges are merged.
 

@@ -39,6 +39,9 @@ def ensure_log(spectrum_path: str, spectrum, app_name: str):
     text = (f"Fit log of {os.path.basename(spectrum_path)}\n"
             f"created {datetime.now():%Y-%m-%d %H:%M:%S} by {app_name}\n"
             f"sample: {spectrum.name}   energy: {spectrum.energy:g} keV   "
+            + (f"temperature: {spectrum.temperature:g} K   "
+               if getattr(spectrum, "temperature", None) is not None else "")
+            + f"format: {getattr(spectrum, 'format', 'PLEPS')}   "
             f"channel width: {spectrum.channel_width * 1000:g} ps   channels: {len(spectrum.spect)}   "
             f"counts: {int(np.sum(spectrum.spect))}\n")
     with open(path, "w", encoding="utf-8") as f:

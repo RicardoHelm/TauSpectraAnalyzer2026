@@ -60,4 +60,25 @@ try:
     raise AssertionError("bad stop channel accepted")
 except fr.PlepsError as e:
     print("expected error:", e)
+# MePS format: one header line "Name_E keV_T K_N Mio_cw ns", counts in time order
+with tempfile.TemporaryDirectory() as tmp:
+    mp = os.path.join(tmp, "3_Test-Sample_11.00keV_293.15K_5.0Mio_PALS_01.12.26_10.00.00.dat")
+    with open(mp, "w") as f:
+        f.write(f"3_Test-Sample_11.00keV_293.15K_5.0Mio_{spec.channel_width:g}ns\n")
+        f.write("\n".join(str(int(v)) for v in spec.spect) + "\n")
+    m, _ = fr.load_spectrum(mp)
+    assert m.format == "MePS" and m.temperature == 293.15 and m.energy == 11.0
+    assert np.array_equal(m.spect, spec.spect) and m.peak_channel == spec.peak_channel
+    assert m.file_name == os.path.basename(mp) and m.path == tmp + os.sep
+    fit, _ = fr.run_fit(fr.FitRequest(comps, gauss, 0.5, 6000, background=bg, fix_background=True), m)
+    assert abs(fit.result_lifetimes[0] - 145) < 3, fit.result_lifetimes
+    bad = os.path.join(tmp, "x_Measurement_Parameter.dat")
+    with open(bad, "w") as f:
+        f.write("Date                         22.11.26\n")
+    try:
+        fr.load_spectrum(bad)
+        raise AssertionError("unknown format accepted")
+    except fr.PlepsError as e:
+        assert "unknown spectrum format" in str(e)
+print("MePS spectrum: same data as the PLEPS file, fit ok")
 print("\nall checks passed")
