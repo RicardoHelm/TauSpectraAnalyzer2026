@@ -11,7 +11,9 @@ Tab "Resolution function" (own fit range and settings): with a reference sample 
 Gaussians of the resolution function are fitted and written as header file — for one spectrum,
 or as a series over several reference spectra (e.g. all energies of a beam time) with one header
 per energy and a table/plot of the widths versus energy. Sample spectra loaded afterwards pick
-up their header by energy.
+up their header by energy. The number of Gaussians, the start FWHM and the "Fit" checkboxes
+refill the start value table as soon as they are changed (the fit uses that table; values from
+a header or an earlier fit are then replaced, the status bar says so).
 
 Spectrum formats: PLEPS (.asc) and MePS spectra (HZDR/ELBE, `*PALS*.dat`: one header line
 `Name_<E>keV_<T>K_<N>Mio_<channel width>ns`, then one count per line) are read directly, no

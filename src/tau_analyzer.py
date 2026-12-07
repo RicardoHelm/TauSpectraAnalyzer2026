@@ -796,10 +796,13 @@ class FitPage(QtWidgets.QWidget):
             self.irf_n = QtWidgets.QSpinBox()
             self.irf_n.setRange(1, 7)
             self.irf_n.setValue(3)
+            self.irf_n.setToolTip("Number of Gaussians of the resolution function.\n"
+                                  "Changing it refills the start value table below.")
             row.addWidget(self.irf_n)
             row.addWidget(QtWidgets.QLabel("start FWHM:"))
             self.irf_fwhm0 = spin(10, 5000, 250, 0, 10, " ps")
-            self.irf_fwhm0.setToolTip("Start FWHM; the other Gaussians start wider and weaker")
+            self.irf_fwhm0.setToolTip("Start FWHM; the other Gaussians start wider and weaker.\n"
+                                      "Changing it refills the start value table below.")
             row.addWidget(self.irf_fwhm0, 1)
             bl.addLayout(row)
             row = QtWidgets.QHBoxLayout()
@@ -808,16 +811,12 @@ class FitPage(QtWidgets.QWidget):
             for key, text in (("fwhms", "widths"), ("amps", "weights"), ("shifts", "shifts")):
                 cb = QtWidgets.QCheckBox(text)
                 cb.setChecked(True)
+                cb.setToolTip(f"Fit the {text} of the Gaussians (refills the start value table)")
                 self.irf_free[key] = cb
                 row.addWidget(cb)
             row.addStretch(1)
             bl.addLayout(row)
             row = QtWidgets.QHBoxLayout()
-            b = QtWidgets.QPushButton("Generate start values")
-            b.setToolTip("Fill the table with start values from the settings above.\n"
-                         "With a free t0 the shift of Gaussian 1 stays fixed (time origin).")
-            b.clicked.connect(self.generate_start_values)
-            row.addWidget(b)
             b = QtWidgets.QPushButton("Load header…")
             b.setToolTip("Use the Gaussians of an existing header as start values")
             b.clicked.connect(self.open_header_dialog)
@@ -939,6 +938,11 @@ class FitPage(QtWidgets.QWidget):
             for k, cb in self.irf_free.items():
                 cb.setChecked(str(self.value(f"irf_free_{k}", "true")).lower() == "true")
             self.generate_start_values()
+            # the settings above the table fill it directly: what is shown is what gets fitted
+            self.irf_n.valueChanged.connect(self._regenerate)
+            self.irf_fwhm0.valueChanged.connect(self._regenerate)
+            for cb in self.irf_free.values():
+                cb.toggled.connect(self._regenerate)
         else:
             self.auto_header_cb.setChecked(str(self.value("auto_header", "true")).lower() == "true")
             comps = self.value("components", "")
@@ -1301,7 +1305,18 @@ class FitPage(QtWidgets.QWidget):
             del self.references[name]
             self._fill_ref_combo()
 
+    def _regenerate(self, *_):
+        """A generator setting changed: refill the table, saying so if that replaced
+        values from a header, a fit or the fit log."""
+        old = self.irf_source
+        self.generate_start_values()
+        if old and not old.startswith("generated"):
+            self.status("Start value table regenerated from the settings (replaced the values "
+                        f"from {old})")
+
     def generate_start_values(self):
+        """Fill the table from the Gaussians count, start FWHM and Fit checkboxes.
+        With a free t0 the shift of Gaussian 1 stays fixed (time origin)."""
         free = [k for k, cb in self.irf_free.items() if cb.isChecked()]
         self._set_gaussians(fr.start_gaussians(self.irf_n.value(), self.irf_fwhm0.value(), free,
                                                fixed_t0=self.t0_fixed.isChecked()), "generated")

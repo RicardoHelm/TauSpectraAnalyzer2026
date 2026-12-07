@@ -155,7 +155,7 @@ r.ref_intensities.setText("")
 r.save_reference()
 r.irf_n.setValue(2)
 r.irf_fwhm0.setValue(250)
-r.generate_start_values()
+assert r.irf_table.rowCount() == 2, "table follows the Gaussians count"
 ref6 = os.path.join(REF, "reference_6.00keV.asc")
 r.load_spectrum(ref6)
 assert r.start_frac.value() == 0.0004 and r.stop_ch.value() < 3000
