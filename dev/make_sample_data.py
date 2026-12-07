@@ -17,17 +17,17 @@ ENERGY = 11.0                 # keV
 CHANNEL_WIDTH = 0.003         # ns
 CHANNELS = 8192
 T0 = 1500.3                   # channel of time zero
-LIFETIMES = [145.0, 400.0, 2000.0]      # ps
-INTENSITIES = [85.0, 13.0, 2.0]         # %
-IRF_FWHMS = [250.0, 420.0]              # ps
-IRF_WEIGHTS = [80.0, 20.0]              # %
-IRF_SHIFTS = [0.0, 30.0]                # ps
+LIFETIMES = [110.0, 400.0, 2000.0]      # ps
+INTENSITIES = [75.0, 15.0, 10.0]        # %
+IRF_FWHMS = [210.0, 270.0, 400.0]       # ps; effective FWHM of the sum: 219.5 ps
+IRF_WEIGHTS = [80.0, 15.0, 5.0]         # %
+IRF_SHIFTS = [0.0, 25.0, 60.0]          # ps
 COUNTS = 5e6
-BACKGROUND = 20.0                       # counts per channel
+BACKGROUND = 1.0                        # counts per channel
 SEED = 1
 
 
-def model(lifetimes=None, intensities=None, fwhms=None, weights=None, shifts=None):
+def model(lifetimes=None, intensities=None, fwhms=None, weights=None, shifts=None, background=None):
     """Binned lifetime spectrum: sum of exponentials convolved with the Gaussian IRF."""
     lifetimes = LIFETIMES if lifetimes is None else lifetimes
     intensities = INTENSITIES if intensities is None else intensities
@@ -47,7 +47,7 @@ def model(lifetimes=None, intensities=None, fwhms=None, weights=None, shifts=Non
         sig = w / (2 * np.sqrt(2 * np.log(2)))
         irf += a / 100 * np.exp(-0.5 * ((k - s) / sig) ** 2) / (sig * np.sqrt(2 * np.pi))
     conv = np.convolve(decay, irf, mode="same") * dt * dt
-    return COUNTS * conv.reshape(CHANNELS, sub).sum(axis=1) + BACKGROUND
+    return COUNTS * conv.reshape(CHANNELS, sub).sum(axis=1) + (BACKGROUND if background is None else background)
 
 
 def write_spectrum(name, data, energy=None, folder=None):
@@ -92,6 +92,7 @@ def write_header(spec_file):
 # wider with energy (values made up for testing).
 REF_LIFETIMES = [180.0, 380.0]          # ps
 REF_INTENSITIES = [80.0, 20.0]          # %
+REF_BACKGROUND = 20.0                   # counts per channel
 REF_SERIES = {                          # energy (keV): (FWHMs, weights, shifts)
     2.0: ([240.0, 400.0], [85.0, 15.0], [0.0, 25.0]),
     6.0: ([255.0, 420.0], [80.0, 20.0], [0.0, 30.0]),
@@ -103,15 +104,18 @@ def write_reference_series(rng):
     folder = os.path.join(OUT, "reference")
     os.makedirs(folder, exist_ok=True)
     for energy, (w, a, s) in REF_SERIES.items():
-        data = rng.poisson(model(REF_LIFETIMES, REF_INTENSITIES, w, a, s))
+        data = rng.poisson(model(REF_LIFETIMES, REF_INTENSITIES, w, a, s, REF_BACKGROUND))
         print("wrote", write_spectrum(f"reference_{energy:.2f}keV", data, energy, folder))
 
 
 if __name__ == "__main__":
+    # sample spectrum + header; the reference spectra only with --reference
+    # (they have their own random numbers, so the sample can change without them)
+    import sys
     os.makedirs(OUT, exist_ok=True)
-    rng = np.random.default_rng(SEED)
     name = f"synthetic_{ENERGY:.2f}keV"
-    spec = write_spectrum(name, rng.poisson(model()))
+    spec = write_spectrum(name, np.random.default_rng(SEED).poisson(model()))
     print("wrote", spec)
     print("wrote", write_header(name + ".asc"))
-    write_reference_series(rng)
+    if "--reference" in sys.argv:
+        write_reference_series(np.random.default_rng(SEED + 1))

@@ -118,7 +118,7 @@ assert s._ax.get_xlim()[0] <= -1.9
 # collapsed boxes keep a summary; the fit button stays outside the scroll area
 assert not s.cut_box.is_expanded() and not s.irf_box.is_expanded() and r.irf_box.is_expanded()
 assert "151 channels cut" in s.cut_box.summary.text(), s.cut_box.summary.text()
-assert "header11.00.dat" in s.irf_box.summary.text() and "2 Gaussians" in s.irf_box.summary.text()
+assert "header11.00.dat" in s.irf_box.summary.text() and "3 Gaussians" in s.irf_box.summary.text()
 assert not isinstance(s.fit_btn.parent().parent(), QtWidgets.QScrollArea)
 assert s.fit_btn.visibleRegion().boundingRect().height() > 30, "fit button not visible"
 s.cut_box.button.click()

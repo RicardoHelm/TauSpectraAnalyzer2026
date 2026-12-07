@@ -21,15 +21,16 @@ import make_sample_data as msd  # noqa: E402
 
 DATA = os.path.join(HERE, "sample_data")
 # Noise-free copy of the sample spectrum: the fit must give back the true values.
-# (With Poisson noise, the sqrt(N) weighting of pleps pulls the 2000 ps component
-# low, to about 1750 ps, so the noisy file is no good as an exact check.)
+# (With Poisson noise, the sqrt(N) weighting of pleps biases the long component,
+# so the noisy file is no good as an exact check.)
 msd.OUT = tempfile.mkdtemp()
 spec, _ = fr.load_spectrum(msd.write_spectrum("noise_free", np.round(msd.model())))
 header = fr.find_header([DATA], spec.energy)
 assert header, "header not found"
 rf, _ = fr.load_header(header)
 gauss = [fr.IrfGaussian(w, a, s) for w, a, s in zip(rf.fwhms, rf.amps, rf.shifts)]
-bg = 20.0   # true background; a fixed background estimated from data biases the long lifetime
+bg = msd.BACKGROUND   # true background; one estimated from data biases the long lifetime
+TAU, INT = msd.LIFETIMES, msd.INTENSITIES
 
 
 def check(name, req):
@@ -37,9 +38,9 @@ def check(name, req):
     fit, log = fr.run_fit(req, spec)
     print(f"--- {name}: chi2 = {fit.chi2:.3f}")
     print(fr.results_table(fit))
-    for t, dt, ref in zip(fit.result_lifetimes, fit.fit_err_lt, [145, 400, 2000]):
+    for t, dt, ref in zip(fit.result_lifetimes, fit.fit_err_lt, TAU):
         assert abs(t - ref) < 0.02 * ref, (name, t, ref)
-    for I, dI, ref in zip(fit.result_intensities, fit.fit_err_int, [85, 13, 2]):
+    for I, dI, ref in zip(fit.result_intensities, fit.fit_err_int, INT):
         assert abs(I - ref) < 0.03 * ref, (name, I, ref)
     return fit
 
@@ -52,7 +53,7 @@ check("free bg, exclusion", fr.FitRequest(comps, gauss, 0.5, 6000, exclusions=[(
 free = [fr.IrfGaussian(g.fwhm * (1.1 if j == 0 else 1), g.weight, g.shift,
                        {"fwhms": j == 0, "amps": False, "shifts": False}) for j, g in enumerate(gauss)]
 check("IRF width 1 fitted", fr.FitRequest(comps, free, 0.5, 6000, background=bg, fix_background=True))
-fixed = [fr.Component(145, True), fr.Component(450), fr.Component(1800, intensity=2.0)]
+fixed = [fr.Component(TAU[0], True), fr.Component(450), fr.Component(1800, intensity=INT[2])]
 check("fixed tau1 and I3", fr.FitRequest(fixed, gauss, 0.5, 6000, background=bg, fix_background=True))
 
 try:
@@ -71,7 +72,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert np.array_equal(m.spect, spec.spect) and m.peak_channel == spec.peak_channel
     assert m.file_name == os.path.basename(mp) and m.path == tmp + os.sep
     fit, _ = fr.run_fit(fr.FitRequest(comps, gauss, 0.5, 6000, background=bg, fix_background=True), m)
-    assert abs(fit.result_lifetimes[0] - 145) < 3, fit.result_lifetimes
+    assert abs(fit.result_lifetimes[0] - TAU[0]) < 3, fit.result_lifetimes
     bad = os.path.join(tmp, "x_Measurement_Parameter.dat")
     with open(bad, "w") as f:
         f.write("Date                         22.11.26\n")
@@ -98,7 +99,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert np.array_equal(m.spect, spec.spect) and np.isnan(m.energy) and m.format.startswith("plain")
     assert fr.find_header([DATA], m.energy) is None and fr.fmt_energy(m.energy) == "unknown energy"
     fit, _ = fr.run_fit(fr.FitRequest(comps, gauss, 0.5, 6000, background=bg, fix_background=True), m)
-    assert abs(fit.result_lifetimes[0] - 145) < 3, fit.result_lifetimes
+    assert abs(fit.result_lifetimes[0] - TAU[0]) < 3, fit.result_lifetimes
     rp = os.path.join(tmp, "reversed.dat")                # reversed time order, with energy
     with open(rp, "w") as f:
         f.write("\n".join(str(int(v)) for v in spec.spect[::-1]) + "\n")
