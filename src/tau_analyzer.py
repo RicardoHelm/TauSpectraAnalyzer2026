@@ -2748,10 +2748,26 @@ class MainWindow(QtWidgets.QMainWindow):
         super().closeEvent(event)
 
 
+def icon_path(ext="ico"):
+    """App icon (made from the SVG by dev/make_icon.py); in the exe it sits in the
+    PyInstaller data folder."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, "icons", f"tauSA2026.{ext}")
+
+
 def main():
+    if sys.platform == "win32":
+        # own taskbar entry and icon instead of the one of python.exe
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("TauSpectraAnalyzer.2026")
+        except Exception:
+            pass
     QtCore.QCoreApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    if os.path.isfile(icon_path()):
+        app.setWindowIcon(QtGui.QIcon(icon_path()))
     w = MainWindow()
     w.show()
     for arg in sys.argv[1:]:

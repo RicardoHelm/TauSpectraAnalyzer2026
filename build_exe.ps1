@@ -26,6 +26,8 @@ $keep = if (Test-Path $readme) { Get-Content $readme -Raw } else { $null }
     --distpath (Join-Path $PSScriptRoot "dist") --workpath (Join-Path $PSScriptRoot ".build") `
     --specpath (Join-Path $PSScriptRoot ".build") --exclude-module tkinter `
     --paths (Join-Path $PSScriptRoot "src") `
+    --icon (Join-Path $PSScriptRoot "src\icons\tauSA2026.ico") `
+    --add-data "$(Join-Path $PSScriptRoot 'src\icons\tauSA2026.ico');icons" `
     (Join-Path $PSScriptRoot "src\tau_analyzer.py")
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
 
