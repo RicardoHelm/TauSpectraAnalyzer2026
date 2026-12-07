@@ -25,6 +25,9 @@ which IRF parameters to fit); "Copy from Spectrum analysis tab" fills these in a
 point. Each spectrum gets the header of its energy. Results as table and plots versus energy,
 and every spectrum's fit log gets the entry. Double-click a row to open it in the analysis tab.
 
+Dark mode is the default; View > Dark mode (Ctrl+D) switches to light mode, the choice is
+remembered. Saved plots look like the screen.
+
 Fit log: next to each spectrum, `<name>_fitlog.txt` is created when the spectrum is loaded for the
 first time. Every fit (single, series, failed) appends its start parameters and results. When a
 spectrum with a fit log is loaded again, the last fit settings are loaded from it.

@@ -76,6 +76,10 @@ def entries(path):
     return fitlog.read_log(path).count(fitlog.SETTINGS_TAG)
 
 
+# dark mode is the default; View > Dark mode switches to light and back
+assert w.dark_action.isChecked() and ta.fg() == "#dcdcdc"
+assert app.palette().color(app.palette().Window).value() < 128
+
 # ---------------- spectrum analysis tab, fit log
 spec_path = os.path.join(DATA, "synthetic_11.00keV.asc")
 s.load_spectrum(spec_path)
@@ -222,6 +226,15 @@ st = QtCore.QSettings(ta.SETTINGS_KEY, ta.SETTINGS_KEY)
 assert st.value("series/use_own") in (True, "true")
 assert '"cut_out": [[2500, 2600]]' in st.value("series/own_settings")
 w.grab().save(os.path.join(OUT, "5_series_own_settings.png"))
+w.dark_action.setChecked(False)                          # light mode
+assert ta.fg() == "#000000" and app.palette().color(app.palette().Window).value() > 128
+assert QtCore.QSettings(ta.SETTINGS_KEY, ta.SETTINGS_KEY).value("dark_mode") in (False, "false")
+w.grab().save(os.path.join(OUT, "6_light_mode.png"))
+w.pages.setCurrentWidget(s)
+app.processEvents()
+w.grab().save(os.path.join(OUT, "7_light_mode_fit.png"))
+w.dark_action.setChecked(True)
+w.pages.setCurrentWidget(ser)
 ser.src_analysis.setChecked(True)
 assert ser.src_stack.currentIndex() == 0
 

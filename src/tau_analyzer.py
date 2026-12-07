@@ -37,6 +37,64 @@ APP_NAME = "Tau Spectra Analyzer"
 SETTINGS_KEY = "TauSpectraAnalyzer"
 SPECTRUM_FILTER = "PLEPS spectra (*.asc *.dat);;All files (*)"
 HEADER_FILTER = "Header files (header*.dat *.dat);;All files (*)"
+MPL_THEMES = {
+    False: dict(fig="#ffffff", ax="#ffffff", fg="#000000", grid="#b0b0b0", legend="#ffffff", edge="#cccccc"),
+    True: dict(fig="#2b2b2b", ax="#1e1e1e", fg="#dcdcdc", grid="#6a6a6a", legend="#2b2b2b", edge="#5a5a5a"),
+}
+_theme = {"dark": True}
+
+
+def fg():
+    """Foreground colour of the plots (black in light mode, light grey in dark mode)."""
+    return MPL_THEMES[_theme["dark"]]["fg"]
+
+
+def apply_mpl_theme(dark):
+    """Matplotlib colours for all figures and axes created from now on."""
+    _theme["dark"] = bool(dark)
+    t = MPL_THEMES[bool(dark)]
+    matplotlib.rcParams.update({
+        "figure.facecolor": t["fig"], "axes.facecolor": t["ax"], "axes.edgecolor": t["fg"],
+        "axes.labelcolor": t["fg"], "text.color": t["fg"], "xtick.color": t["fg"],
+        "ytick.color": t["fg"], "grid.color": t["grid"], "legend.facecolor": t["legend"],
+        "legend.edgecolor": t["edge"], "savefig.facecolor": "auto"})
+
+
+def dark_palette() -> QtGui.QPalette:
+    p = QtGui.QPalette()
+    C = QtGui.QColor
+    for role, col in (
+        (QtGui.QPalette.Window, C(53, 53, 53)), (QtGui.QPalette.WindowText, C(220, 220, 220)),
+        (QtGui.QPalette.Base, C(35, 35, 35)), (QtGui.QPalette.AlternateBase, C(53, 53, 53)),
+        (QtGui.QPalette.ToolTipBase, C(25, 25, 25)), (QtGui.QPalette.ToolTipText, C(220, 220, 220)),
+        (QtGui.QPalette.Text, C(220, 220, 220)), (QtGui.QPalette.Button, C(53, 53, 53)),
+        (QtGui.QPalette.ButtonText, C(220, 220, 220)), (QtGui.QPalette.BrightText, C(255, 80, 80)),
+        (QtGui.QPalette.Link, C(42, 130, 218)), (QtGui.QPalette.Highlight, C(42, 130, 218)),
+        (QtGui.QPalette.HighlightedText, C(255, 255, 255)),
+    ):
+        p.setColor(role, col)
+    for role in (QtGui.QPalette.Text, QtGui.QPalette.ButtonText, QtGui.QPalette.WindowText):
+        p.setColor(QtGui.QPalette.Disabled, role, C(127, 127, 127))
+    return p
+
+
+class DarkStyle(QtWidgets.QProxyStyle):
+    """Fusion with lighter check boxes and radio buttons: with the dark palette their
+    unchecked indicators are hardly visible (above all in tables)."""
+    INDICATORS = (QtWidgets.QStyle.PE_IndicatorCheckBox, QtWidgets.QStyle.PE_IndicatorRadioButton,
+                  QtWidgets.QStyle.PE_IndicatorItemViewItemCheck)
+
+    def __init__(self):
+        super().__init__("Fusion")
+
+    def drawPrimitive(self, element, option, painter, widget=None):
+        if element in self.INDICATORS:
+            option = type(option)(option)
+            option.palette.setColor(QtGui.QPalette.Base, QtGui.QColor(95, 95, 95))
+            option.palette.setColor(QtGui.QPalette.Window, QtGui.QColor(150, 150, 150))
+        super().drawPrimitive(element, option, painter, widget)
+
+
 COMPONENT_COLORS = ["#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#8c564b", "#e377c2", "#17becf"]
 
 DEFAULT_COMPONENTS = [fr.Component(150), fr.Component(400), fr.Component(1800)]
@@ -123,7 +181,7 @@ def draw_lifetime_series(fig, rows):
                          [r["fit"].fit_err_int[j] for r in sel], fmt="o-", ms=4, color=color,
                          label=f"I{j + 1}")
         ax1.errorbar([r["energy"] for r in ok], [r["fit"].result_mean_lifetime for r in ok],
-                     [r["fit"].fit_err_mean_lifetime for r in ok], fmt="s--", ms=4, color="black",
+                     [r["fit"].fit_err_mean_lifetime for r in ok], fmt="s--", ms=4, color=fg(),
                      label="τ mean")
         ax1.set_yscale("log")
         for ax in (ax1, ax2):
@@ -178,7 +236,7 @@ class SeriesDialog(QtWidgets.QDialog):
             canvas = FigureCanvasQTAgg(fig)
             ax = fig.add_subplot(111)
             e = [r["energy"] for r in ok]
-            ax.plot(e, [r["eff_fwhm"] for r in ok], "o-", color="black", label="effective FWHM")
+            ax.plot(e, [r["eff_fwhm"] for r in ok], "o-", color=fg(), label="effective FWHM")
             n = max(len(r["fit"].result_irf_fwhms) for r in ok)
             for j in range(n):
                 pts = [(r["energy"], r["fit"].result_irf_fwhms[j]) for r in ok
@@ -316,6 +374,12 @@ class PlotToolbar(NavigationToolbar2QT):
 
     def home(self, *args):
         self._on_home()
+
+    def refresh_icons(self):
+        """Icons again after a theme change (matplotlib draws them light on dark backgrounds)."""
+        for _text, _tip, image, callback in self.toolitems:
+            if callback in self._actions:
+                self._actions[callback].setIcon(self._icon(image + ".png"))
 
 
 class FitPage(QtWidgets.QWidget):
@@ -1616,7 +1680,7 @@ class FitPage(QtWidgets.QWidget):
             else:
                 label += (f", τ$_{{mean}}$ = "
                           f"{fmt_pm(fit.result_mean_lifetime, fit.fit_err_mean_lifetime)} ps")
-            ax.plot(X(fch), fit.complete_fit, "-", color="black", lw=1.2, label=label)
+            ax.plot(X(fch), fit.complete_fit, "-", color=fg(), lw=1.2, label=label)
             if self.cb_components.isChecked():
                 for i, comp in enumerate(fit.full_model[:-2]):
                     ax.plot(X(ch), comp, "--", lw=0.9, color=COMPONENT_COLORS[i % len(COMPONENT_COLORS)],
@@ -1627,7 +1691,7 @@ class FitPage(QtWidgets.QWidget):
             if self.cb_irf.isChecked():
                 self._plot_irf(ax, fit, X, ch)
             axr.plot(X(fit.channels), fit.residuals, ".", ms=2, color="#ff7f0e")
-            axr.axhline(0, color="black", lw=0.6)
+            axr.axhline(0, color=fg(), lw=0.6)
             for v in (-3, 3):
                 axr.axhline(v, color="grey", lw=0.5, ls="--")
             m = max(4.0, float(np.nanmax(np.abs(fit.residuals))) * 1.1)
@@ -2329,6 +2393,11 @@ class SeriesPage(QtWidgets.QWidget):
         self.status(f"Series done: {ok} of {len(rows)} spectra fitted"
                     + (" (cancelled)" if self.series_worker.cancel else "") + " – each fit log has the entry", 10000)
 
+    def apply_theme(self):
+        self.figure.set_facecolor(MPL_THEMES[_theme["dark"]]["fig"])
+        draw_lifetime_series(self.figure, getattr(self, "rows", []))
+        self.canvas.draw_idle()
+
     # --------------------------------------------------------------- output
     def _table_text(self):
         rows = getattr(self, "rows", None)
@@ -2411,6 +2480,38 @@ class MainWindow(QtWidgets.QMainWindow):
         if geo is not None:
             self.restoreGeometry(geo)
         self.pages.setCurrentIndex(int(self.settings.value("tab", 0)))
+
+        app = QtWidgets.QApplication.instance()
+        self._light_style = app.style().objectName()
+        self._light_palette = QtGui.QPalette(app.palette())
+        vm = self.menuBar().addMenu("&View")
+        self.dark_action = vm.addAction("Dark mode")
+        self.dark_action.setCheckable(True)
+        self.dark_action.setShortcut("Ctrl+D")
+        self.dark_action.setToolTip("Switch between dark and light mode")
+        self.dark_action.toggled.connect(self.apply_theme)
+        # dark mode is the default; the last choice is remembered
+        dark = str(self.settings.value("dark_mode", "true")).lower() == "true"
+        self.dark_action.setChecked(dark)
+        if not dark:
+            self.apply_theme(False)
+
+    def apply_theme(self, dark):
+        app = QtWidgets.QApplication.instance()
+        if dark:
+            app.setStyle(DarkStyle())
+            app.setPalette(dark_palette())
+        else:
+            app.setStyle(QtWidgets.QStyleFactory.create(self._light_style))
+            app.setPalette(self._light_palette)
+        apply_mpl_theme(dark)
+        self.settings.setValue("dark_mode", bool(dark))
+
+        for p in (self.sample, self.irf):
+            p.figure.set_facecolor(MPL_THEMES[bool(dark)]["fig"])
+            p.toolbar.refresh_icons()
+            p.redraw()
+        self.series.apply_theme()
 
     def page(self) -> FitPage:
         return self.pages.currentWidget()
