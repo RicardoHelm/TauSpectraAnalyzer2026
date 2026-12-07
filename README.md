@@ -15,7 +15,7 @@ up their header by energy. The number of Gaussians, the start FWHM and the "Fit"
 refill the start value table as soon as they are changed (the fit uses that table; values from
 a header or an earlier fit are then replaced, the status bar says so).
 
-Icon: `src/icons/tauSA2026_original.svg` (Inkscape); `python dev/make_icon.py` turns it into
+Icon: `src/icons/Icon_tauSA2026.svg` (Inkscape); `python dev/make_icon.py` turns it into
 the .ico/.png used for the exe, the window and the taskbar.
 
 Spectrum formats: PLEPS (.asc) and MePS spectra (HZDR/ELBE, `*PALS*.dat`: one header line

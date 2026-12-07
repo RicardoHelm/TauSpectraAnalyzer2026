@@ -14,7 +14,7 @@ from PyQt5 import QtCore, QtGui, QtSvg, QtWidgets
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ICONS = os.path.join(HERE, "..", "src", "icons")
-SRC = os.path.join(ICONS, "tauSA2026_original.svg")
+SRC = os.path.join(ICONS, "Icon_tauSA2026.svg")
 
 
 def main():
